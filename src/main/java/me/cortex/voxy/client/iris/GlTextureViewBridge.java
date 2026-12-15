@@ -11,6 +11,11 @@ import java.lang.reflect.Constructor;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.lwjgl.opengl.GL11C.GL_TEXTURE_2D;
+import static org.lwjgl.opengl.GL14C.GL_DEPTH_COMPONENT24;
+import static org.lwjgl.opengl.GL45C.glCreateTextures;
+import static org.lwjgl.opengl.GL45C.glTextureStorage2D;
+
 /**
  * Bridges raw OpenGL texture names owned by Voxy into the GpuTextureView
  * abstraction introduced by Iris 1.12.3 / RenderPearl.
@@ -39,6 +44,22 @@ public final class GlTextureViewBridge {
     }
 
     private static final Map<Integer, GpuTextureView> CACHE = new HashMap<>();
+    private static GpuTextureView PLACEHOLDER;
+
+    /**
+     * A stable, permanently-valid 1x1 depth view used when Voxy's own depth
+     * target is not allocated yet (e.g. while the render pipeline is being
+     * rebuilt). Iris requires every registered sampler to resolve to a valid,
+     * non-closed view; returning null makes it log "missing or closed sampler
+     * texture" and bind an empty texture.
+     */
+    public static synchronized GpuTextureView placeholder() {
+        if (PLACEHOLDER != null) return PLACEHOLDER;
+        int glId = glCreateTextures(GL_TEXTURE_2D);
+        glTextureStorage2D(glId, 1, GL_DEPTH_COMPONENT24, 1, 1);
+        PLACEHOLDER = depthView(glId, 1, 1, GpuFormat.D32_FLOAT);
+        return PLACEHOLDER;
+    }
 
     /**
      * Wraps a raw GL texture name in a depth-float view. The returned view is
@@ -56,11 +77,16 @@ public final class GlTextureViewBridge {
     public static synchronized GpuTextureView depthView(int glId, int width, int height, GpuFormat format) {
         if (glId == 0) return null;
         var cached = CACHE.get(glId);
-        if (cached != null) return cached;
+        if (cached != null && !cached.isClosed() && !cached.texture().isClosed()) return cached;
         try {
+            // GlTexture's constructor is (usage, label, format, w, h, depth, mips, id, fboCache):
+            // the FIRST int becomes usage() and the EIGHTH becomes the stored GL id (see
+            // BaseGpuTexture and GlTexture.glId()). Passing them the other way round makes
+            // resolve() see usage without TEXTURE_BINDING and makes glId() return the usage
+            // value, so Iris binds the wrong texture and reports target mismatches.
             int usage = GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_RENDER_ATTACHMENT;
-            var texture = TEXTURE_CTOR.newInstance(glId, "Voxy depth " + glId, format,
-                Math.max(width, 1), Math.max(height, 1), 1, 1, usage, null);
+            var texture = TEXTURE_CTOR.newInstance(usage, "Voxy depth " + glId, format,
+                Math.max(width, 1), Math.max(height, 1), 1, 1, glId, null);
             var view = VIEW_CTOR.newInstance(texture, 0, 1, null);
             CACHE.put(glId, view);
             return view;

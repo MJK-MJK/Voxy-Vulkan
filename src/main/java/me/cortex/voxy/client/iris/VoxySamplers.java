@@ -44,11 +44,11 @@ public class VoxySamplers {
 
     private static GpuTextureView depthView(IrisRenderingPipeline pipeline, boolean translucent) {
         var pipeData = ((IGetIrisVoxyPipelineData) pipeline).voxy$getPipelineData();
-        if (pipeData == null || pipeData.thePipeline == null) return null;
+        if (pipeData == null || pipeData.thePipeline == null) return GlTextureViewBridge.placeholder();
 
         var fb = translucent ? pipeData.thePipeline.fbTranslucent : pipeData.thePipeline.fb;
         var texture = fb.getDepthTex();
-        if (texture == null) return null;
+        if (texture == null) return GlTextureViewBridge.placeholder();
 
         return GlTextureViewBridge.depthView(texture.id, texture.getWidth(), texture.getHeight(),
             gpuFormat(fb.getFormat()));

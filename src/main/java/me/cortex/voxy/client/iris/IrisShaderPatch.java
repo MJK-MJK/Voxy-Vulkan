@@ -49,28 +49,33 @@ public class IrisShaderPatch {
     private static final class SamplerDeserializer implements JsonDeserializer<Object2ObjectLinkedOpenHashMap<String, String>> {
         @Override
         public Object2ObjectLinkedOpenHashMap<String, String> deserialize(JsonElement json, Type typeOfT, JsonDeserializationContext context) throws JsonParseException {
+            return NamedTypeDeserializer.parse(json, "sampler2D", true);
+        }
+    }
+
+    private static final class ImageDeserializer implements JsonDeserializer<Object2ObjectLinkedOpenHashMap<String, String>> {
+        @Override
+        public Object2ObjectLinkedOpenHashMap<String, String> deserialize(JsonElement json, Type typeOfT, JsonDeserializationContext context) throws JsonParseException {
+            return NamedTypeDeserializer.parse(json, "image2D", false);
+        }
+    }
+
+    private static final class NamedTypeDeserializer {
+        static Object2ObjectLinkedOpenHashMap<String, String> parse(JsonElement json, String defaultType, boolean shadowAware) {
             Object2ObjectLinkedOpenHashMap<String, String> ret = new Object2ObjectLinkedOpenHashMap<>();
-            if (json==null) return null;
+            if (json == null || json.isJsonNull()) return ret;
             try {
                 if (json.isJsonArray()) {
                     for (var entry : json.getAsJsonArray()) {
                         var name = entry.getAsString();
-                        var type = "sampler2D";
-                        if (name.matches("shadowtex")) {
-                            type = "sampler2DShadow";
-                        }
-                        ret.put(name, type);
+                        ret.put(name, shadowAware ? inferSamplerType(name) : defaultType);
                     }
-                } else {
+                } else if (json.isJsonObject()) {
                     for (var entry : json.getAsJsonObject().entrySet()) {
-                        String type = "sampler2D";
-                        if (entry.getValue().isJsonNull()) {
-                            if (entry.getKey().matches("shadowtex")) {
-                                type = "sampler2DShadow";
-                            }
-                        } else {
-                            type = entry.getValue().getAsString();
-                        }
+                        var value = entry.getValue();
+                        var type = value == null || value.isJsonNull()
+                            ? (shadowAware ? inferSamplerType(entry.getKey()) : defaultType)
+                            : value.getAsString();
                         ret.put(entry.getKey(), type);
                     }
                 }
@@ -78,6 +83,14 @@ public class IrisShaderPatch {
                 Logger.error(e);
             }
             return ret;
+        }
+
+        private static String inferSamplerType(String name) {
+            // Iris exposes several shadow depth samplers as sampler2DShadow;
+            // the old exact "shadowtex" check missed every numbered variant.
+            return name.startsWith("shadowtex") || name.startsWith("watershadow")
+                ? "sampler2DShadow"
+                : "sampler2D";
         }
     }
 
@@ -170,6 +183,8 @@ public class IrisShaderPatch {
         public String[] uniforms;
         @JsonAdapter(SamplerDeserializer.class)
         public Object2ObjectLinkedOpenHashMap<String, String> samplers;
+        @JsonAdapter(ImageDeserializer.class)
+        public Object2ObjectLinkedOpenHashMap<String, String> images;
         public String opaquePatchData;
         public String translucentPatchData;
         @JsonAdapter(SSBODeserializer.class)
@@ -184,32 +199,33 @@ public class IrisShaderPatch {
         public boolean useDynamicFarPlane;
         //public boolean deferTranslucentRendering;
         public String checkValid() {
+            // Optional lists are normalised to empty arrays in applyDefaults().
+            int translucentBufferCount = this.translucentDrawBuffers == null ? 0 : this.translucentDrawBuffers.length;
             if (this.blending != null) {
                 int i = 0;
                 for (BlendState state : this.blending.values()) {
-                    if (state.buffer != -1 && (state.buffer<0||this.translucentDrawBuffers.length<=state.buffer)) {
-                        if (state.buffer<0) {
+                    if (state != null && state.buffer != -1 && (state.buffer < 0 || translucentBufferCount <= state.buffer)) {
+                        if (state.buffer < 0) {
                             return "Blending buffer is <0 at index: " + i;
                         } else {
-                            return "Blending buffer index out of bounds at "+i+" was "+state.buffer+" maximum is " +(this.translucentDrawBuffers.length-1);
+                            return "Blending buffer index out of bounds at " + i + " was " + state.buffer + " maximum is " + (translucentBufferCount - 1);
                         }
                     }
                     i++;
                 }
             }
-            if (this.opaquePatchData == null) {
-                return "Opaque patch data is null";
-            }
-            if (this.uniforms == null) {
-                return "Uniforms are null";
-            }
-            if (this.opaqueDrawBuffers == null) {
-                return "Opaque draw buffers are null";
-            }
-            if (this.translucentDrawBuffers == null) {
-                return "Translucent draw buffers are null";
+            if (this.opaquePatchData == null && this.translucentPatchData == null) {
+                return "No opaque or translucent patch data was supplied";
             }
             return null;
+        }
+
+        public void applyDefaults() {
+            if (this.uniforms == null) this.uniforms = new String[0];
+            if (this.opaqueDrawBuffers == null) this.opaqueDrawBuffers = new int[0];
+            if (this.translucentDrawBuffers == null) this.translucentDrawBuffers = new int[0];
+            if (this.samplers == null) this.samplers = new Object2ObjectLinkedOpenHashMap<>();
+            if (this.images == null) this.images = new Object2ObjectLinkedOpenHashMap<>();
         }
     }
 
@@ -238,7 +254,7 @@ public class IrisShaderPatch {
         return new Int2ObjectLinkedOpenHashMap<>(this.ssbos);
     }
     public String getPatchOpaqueSource() {
-        return this.patchData.opaquePatchData;
+        return this.patchData.opaquePatchData == null ? "" : this.patchData.opaquePatchData;
     }
     public String getPatchTranslucentSource() {
         return this.patchData.translucentPatchData;
@@ -251,6 +267,10 @@ public class IrisShaderPatch {
     }
     public Object2ObjectLinkedOpenHashMap<String, String> getSamplerSet() {
         return this.patchData.samplers;
+    }
+
+    public Object2ObjectLinkedOpenHashMap<String, String> getImageSet() {
+        return this.patchData.images;
     }
 
 
@@ -379,6 +399,7 @@ public class IrisShaderPatch {
                 }
             }
 
+            patchData.applyDefaults();
             var invalidPatchDataReason = patchData.checkValid();
             if (invalidPatchDataReason!=null) {
                 throw new IllegalStateException("voxy json patch not valid: " + invalidPatchDataReason);

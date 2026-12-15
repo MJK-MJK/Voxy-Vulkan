@@ -57,6 +57,8 @@ import java.util.stream.Collectors;
 import static org.lwjgl.opengl.ARBDirectStateAccess.glBindTextureUnit;
 import static org.lwjgl.opengl.ARBUniformBufferObject.glBindBufferBase;
 import static org.lwjgl.opengl.GL33C.glBindSampler;
+import static org.lwjgl.opengl.GL42C.GL_READ_WRITE;
+import static org.lwjgl.opengl.GL42C.glBindImageTexture;
 import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER;
 
 public class IrisVoxyRenderPipelineData {
@@ -197,12 +199,24 @@ public class IrisVoxyRenderPipelineData {
         var uniforms = layout.uniforms();
         if (uniforms.isEmpty()) return null;
 
+        // Shader packs declare their own aliases in the Voxy patch source. BSL, for
+        // example, emits `mat4 gbufferModelView = vxModelView;` and
+        // `float fogDensity = ...;` in voxy_opaque.glsl. Those names are NOT in
+        // voxy.json's "uniforms" list on purpose. Iris' frame UBO still contains
+        // them, so a full mirror of that UBO redeclares them in Voxy's own struct
+        // and GLSL fails with C1038. Keep the byte layout identical (so the whole
+        // buffer can still be memcpy'd) but only expose the names the pack asked
+        // for; everything else gets a private, mangled name.
+        Set<String> requested = new HashSet<>(Arrays.asList(patch.getUniformList()));
+
         StringBuilder struct = new StringBuilder("{\n");
         var ordered = uniforms.entrySet().stream()
                 .sorted(Comparator.comparingInt(e -> e.getValue().offset()))
                 .toList();
+        int hidden = 0;
         for (var entry : ordered) {
-            struct.append("\t").append(entry.getValue().type().declaration(entry.getKey())).append("\n");
+            String name = requested.contains(entry.getKey()) ? entry.getKey() : "voxyHiddenUniform" + hidden++;
+            struct.append("\t").append(entry.getValue().type().declaration(name)).append("\n");
         }
         struct.append("}");
 
@@ -215,20 +229,39 @@ public class IrisVoxyRenderPipelineData {
     }
 
     private record TextureWSampler(String name, IntSupplier texture, IntSupplier sampler) { }
+    private record TextureWImage(String name, IntSupplier texture, InternalTextureFormat format, String imageType) { }
     public record ImageSet(String layout, IntConsumer bindingFunction) {
 
     }
+
+    private static String imageType(InternalTextureFormat format, String declared) {
+        if (declared != null && !declared.isBlank()) return declared;
+        return switch (format.getShaderDataType().name()) {
+            case "INT" -> "iimage2D";
+            case "UINT" -> "uimage2D";
+            default -> "image2D";
+        };
+    }
+
+    private static String imageFormat(InternalTextureFormat format) {
+        // Most enum names already match GLSL sized formats once lower-cased.
+        // RGBA is the unsized legacy format; images require a sized format.
+        return format == InternalTextureFormat.RGBA ? "rgba8" : format.name().toLowerCase(Locale.ROOT);
+    }
+
     private static ImageSet createImageSet(IrisRenderingPipeline ipipe, IrisShaderPatch patch) {
         var samplerDataSet = patch.getSamplerSet();
-        if (samplerDataSet == null) return null;
+        var imageDataSet = patch.getImageSet();
         Set<String> samplerNameSet = new LinkedHashSet<>(samplerDataSet.keySet());
-        if (samplerNameSet.isEmpty()) return null;
-        Set<TextureWSampler> samplerSet = new LinkedHashSet<>();
+        Set<String> imageNameSet = new LinkedHashSet<>(imageDataSet.keySet());
+        if (samplerNameSet.isEmpty() && imageNameSet.isEmpty()) return null;
 
-        //Built up the external samplers list
+        Set<TextureWSampler> samplerSet = new LinkedHashSet<>();
+        Set<TextureWImage> imageSet = new LinkedHashSet<>();
+
+        // Built up the external samplers list
         Map<String, IntSupplier> externalTextures = new HashMap<>();
         externalTextures.put("lightmap", LightMapHelper::getLightmapTextureId);
-
 
         SamplerHolder samplerBuilder = new SamplerHolder() {
             @Override
@@ -269,57 +302,81 @@ public class IrisVoxyRenderPipelineData {
             }
         };
 
-        // Image bindings are not used by Voxy's shader patch yet. Iris 1.12.3
-        // splits texture images and generic images, so both methods must exist.
+        // Iris 1.12.3 splits texture images and generic images. Collect both so
+        // shader packs can declare `uniform image2D` in their Voxy patch.
         ImageHolder imageBuilder = new ImageHolder() {
             @Override
-            public boolean hasImage(String s) {
-                return false;
+            public boolean hasImage(String name) {
+                return imageNameSet.contains(name);
             }
 
             @Override
             public void addTextureImage(Supplier<GpuTextureView> view, InternalTextureFormat format, String name) {
-
+                if (!hasImage(name)) return;
+                imageSet.add(new TextureWImage(name,
+                    () -> GlTextureViewBridge.glId(view == null ? null : view.get()),
+                    format, imageType(format, imageDataSet.get(name))));
             }
 
             @Override
             public void addImage(Supplier<IrisImage> image, InternalTextureFormat format, String name) {
-
+                if (!hasImage(name)) return;
+                imageSet.add(new TextureWImage(name,
+                    () -> {
+                        var img = image == null ? null : image.get();
+                        return img == null ? 0 : (int) img.getView();
+                    },
+                    format, imageType(format, imageDataSet.get(name))));
             }
         };
 
         ipipe.addGbufferOrShadowSamplers(samplerBuilder, imageBuilder, ipipe::getFlippedAfterPrepare,
             false, true, true, false, WorldRenderTargets.Phase.OPAQUE);
 
-        //samplerSet contains our samplers
         if (samplerSet.size() != samplerNameSet.size()) {
-            Logger.error("Did not find all requested samplers. Found [" + samplerSet.stream().map(a->a.name).collect(Collectors.joining(", ")) + "] expected " + samplerNameSet);
+            Logger.error("Did not find all requested samplers. Found [" + samplerSet.stream().map(a -> a.name).collect(Collectors.joining(", ")) + "] expected " + samplerNameSet);
         }
-
-        //TODO: generate a layout (defines) for all the samplers with the correct types
+        if (imageSet.size() != imageNameSet.size()) {
+            Logger.error("Did not find all requested images. Found [" + imageSet.stream().map(a -> a.name).collect(Collectors.joining(", ")) + "] expected " + imageNameSet);
+        }
 
         StringBuilder builder = new StringBuilder();
         TextureWSampler[] samplers = new TextureWSampler[samplerSet.size()];
         int i = 0;
         for (var entry : samplerSet) {
-            samplers[i]=entry;
-
-            String samplerType = samplerDataSet.get(entry.name);
-            builder.append("layout(binding=(BASE_SAMPLER_BINDING_INDEX+").append(i).append(")) uniform ").append(samplerType).append(" ").append(entry.name).append(";\n");
+            samplers[i] = entry;
+            builder.append("layout(binding=(BASE_SAMPLER_BINDING_INDEX+").append(i).append(")) uniform ")
+                .append(samplerDataSet.getOrDefault(entry.name, "sampler2D"))
+                .append(" ").append(entry.name).append(";\n");
             i++;
         }
 
+        TextureWImage[] images = new TextureWImage[imageSet.size()];
+        if (images.length > 0) {
+            builder.append("#define BASE_IMAGE_BINDING_INDEX (BASE_SAMPLER_BINDING_INDEX + ").append(samplers.length).append(")\n");
+        }
+        i = 0;
+        for (var entry : imageSet) {
+            images[i] = entry;
+            builder.append("layout(binding=(BASE_IMAGE_BINDING_INDEX+").append(i).append("), ")
+                .append(imageFormat(entry.format)).append(") uniform ")
+                .append(entry.imageType).append(" ").append(entry.name).append(";\n");
+            i++;
+        }
 
-        IntConsumer bindingFunction = base->{
-            for (int j = 0; j < samplers.length; j++) {
-                int unit = j+base;
-                var ts = samplers[j];
-                glBindTextureUnit(unit, ts.texture.getAsInt());
-                int sampler = ts.sampler.getAsInt();
-                if (sampler != -1) {
-                    glBindSampler(unit, sampler);
-                } else {
-                    glBindSampler(unit, 0);
+        IntConsumer bindingFunction = base -> {
+            int unit = base;
+            for (var sampler : samplers) {
+                glBindTextureUnit(unit, sampler.texture.getAsInt());
+                int samplerId = sampler.sampler.getAsInt();
+                glBindSampler(unit, samplerId > 0 ? samplerId : 0);
+                unit++;
+            }
+            for (int j = 0; j < images.length; j++) {
+                var image = images[j];
+                int texture = image.texture.getAsInt();
+                if (texture != 0) {
+                    glBindImageTexture(unit + j, texture, 0, false, 0, GL_READ_WRITE, image.format.getGlFormat());
                 }
             }
         };

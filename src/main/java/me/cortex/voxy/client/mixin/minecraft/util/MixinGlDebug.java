@@ -14,10 +14,21 @@ import java.io.StringWriter;
 
 @Mixin(GlDebug.class)
 public class MixinGlDebug {
+    @Unique
+    private static int voxy$targetErrLogged;
+
     @WrapOperation(method = "printDebugLog", at = @At(value = "INVOKE", target = "Lorg/slf4j/Logger;info(Ljava/lang/String;Ljava/lang/Object;)V", remap = false))
     private void voxy$wrapDebug(Logger instance, String base, Object msgObj, Operation<Void> original) {
         if (msgObj instanceof GlDebug.LogEntry msg) {
             var throwable = new Throwable(msg.toString());
+            // Diagnose "Target doesn't match the texture's target": dump a few
+            // stacks so we can see which Java call site performs the bad bind.
+            String text = msg.toString();
+            if (text.contains("Target doesn't match the texture's target") && voxy$targetErrLogged < 3) {
+                voxy$targetErrLogged++;
+                original.call(instance, base + "\nVOXY_TARGET_MISMATCH_STACK\n" + getStackTraceAsString(throwable), throwable);
+                return;
+            }
             if (isCausedByVoxy(throwable.getStackTrace())) {
                 if (!isCausedByShaderCompileTest(throwable.getStackTrace())) {
                     original.call(instance, base + "\n" + getStackTraceAsString(throwable), throwable);
