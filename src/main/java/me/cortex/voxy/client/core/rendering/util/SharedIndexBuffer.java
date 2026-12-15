@@ -1,6 +1,8 @@
 package me.cortex.voxy.client.core.rendering.util;
 
-import me.cortex.voxy.client.core.gl.GlBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxyStaging;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import org.lwjgl.system.MemoryUtil;
 
@@ -12,41 +14,45 @@ public class SharedIndexBuffer {
     public static final SharedIndexBuffer INSTANCE_BYTE = new SharedIndexBuffer(true);
     public static final SharedIndexBuffer INSTANCE_BB_BYTE = new SharedIndexBuffer(true, true);
 
-    private final GlBuffer indexBuffer;
+    private final VoxyBuffer indexBuffer;
 
     public SharedIndexBuffer() {
-        this.indexBuffer = new GlBuffer((1<<16)*6*2 + 6*2*3);
+        this.indexBuffer = VoxyGpu.createBuffer((1<<16)*6*2 + 6*2*3, "Voxy shared index buffer");
         var quadIndexBuff = generateQuadIndicesShort(16380);
         var cubeBuff = generateCubeIndexBuffer();
 
-        long ptr = UploadStream.INSTANCE.upload(this.indexBuffer, 0, this.indexBuffer.size());
-        quadIndexBuff.cpyTo(ptr);
-        cubeBuff.cpyTo((1<<16)*2*6 + ptr);
+        VoxyStaging staging = VoxyStaging.instance();
+        long ptr = staging.upload(this.indexBuffer, 0, this.indexBuffer.size());
+        quadIndexBuff.cpyTo(staging.uploadBaseAddress() + ptr);
+        cubeBuff.cpyTo(staging.uploadBaseAddress() + (1<<16)*2*6 + ptr);
 
         quadIndexBuff.free();
         cubeBuff.free();
-        UploadStream.INSTANCE.commit();
+        VoxyStaging.instance().commit();
     }
 
     private SharedIndexBuffer(boolean type2) {
-        this.indexBuffer = new GlBuffer((1<<8)*6 + 6*2*3);
+        this.indexBuffer = VoxyGpu.createBuffer((1<<8)*6 + 6*2*3, "Voxy byte index buffer");
         var quadIndexBuff = generateQuadIndicesByte(63);
         var cubeBuff = generateCubeIndexBuffer();
 
-        long ptr = UploadStream.INSTANCE.upload(this.indexBuffer, 0, this.indexBuffer.size());
-        quadIndexBuff.cpyTo(ptr);
-        cubeBuff.cpyTo((1<<8)*6 + ptr);
+        VoxyStaging staging = VoxyStaging.instance();
+        long ptr = staging.upload(this.indexBuffer, 0, this.indexBuffer.size());
+        quadIndexBuff.cpyTo(staging.uploadBaseAddress() + ptr);
+        cubeBuff.cpyTo(staging.uploadBaseAddress() + (1<<8)*6 + ptr);
 
         quadIndexBuff.free();
         cubeBuff.free();
     }
 
     private SharedIndexBuffer(boolean type2, boolean type3) {
-        this.indexBuffer = new GlBuffer(6*2*3*(256/8));
+        this.indexBuffer = VoxyGpu.createBuffer(6L*2*3*(256/8), "Voxy cube index buffer");
         var cubeBuff = generateByteCubesIndexBuffer(256/8);
 
-        cubeBuff.cpyTo(UploadStream.INSTANCE.upload(this.indexBuffer, 0, this.indexBuffer.size()));
-        UploadStream.INSTANCE.commit();
+        VoxyStaging staging = VoxyStaging.instance();
+        long ptr = staging.upload(this.indexBuffer, 0, this.indexBuffer.size());
+        cubeBuff.cpyTo(staging.uploadBaseAddress() + ptr);
+        VoxyStaging.instance().commit();
         cubeBuff.free();
     }
 
@@ -221,6 +227,10 @@ public class SharedIndexBuffer {
     }
 
     public int id() {
-        return this.indexBuffer.id;
+        return this.indexBuffer.glId();
+    }
+
+    public VoxyBuffer buffer() {
+        return this.indexBuffer;
     }
 }

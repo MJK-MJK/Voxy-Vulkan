@@ -8,6 +8,14 @@ import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
+import me.cortex.voxy.client.core.gpu.GlBufferView;
+import me.cortex.voxy.client.core.gpu.VoxyBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyCompute;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline;
+import me.cortex.voxy.client.core.gpu.VoxyStaging;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.Binding;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.DescriptorType;
 import me.cortex.voxy.client.core.rendering.GeometryCache;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.client.core.rendering.building.BuiltSection;
@@ -177,19 +185,31 @@ public class AsyncNodeManager {
         return resultSet;
     }
 
-    private final Shader scatterWrite = Shader.make()
+    private final Shader scatterWriteShader = Shader.make()
             .define("INPUT_BUFFER_BINDING", 0)
             .define("OUTPUT_BUFFER1_BINDING", 1)
             .define("OUTPUT_BUFFER2_BINDING", 2)
             .add(ShaderType.COMPUTE, "voxy:util/scatter.comp")
             .compile();
 
-    private final Shader multiMemcpy = Shader.make()
+    private final Shader multiMemcpyShader = Shader.make()
             .define("INPUT_HEADER_BUFFER_BINDING", 0)
             .define("INPUT_DATA_BUFFER_BINDING", 1)
             .define("OUTPUT_BUFFER_BINDING", 2)
             .add(ShaderType.COMPUTE, "voxy:util/memcpy.comp")
             .compile();
+
+    private final VoxyComputePipeline scatterWrite = VoxyCompute.create(
+            "voxy/scatter", "util/scatter.comp", "default", scatterWriteShader,
+            List.of(new Binding(0, DescriptorType.STORAGE_BUFFER),
+                    new Binding(1, DescriptorType.STORAGE_BUFFER),
+                    new Binding(2, DescriptorType.STORAGE_BUFFER)));
+
+    private final VoxyComputePipeline multiMemcpy = VoxyCompute.create(
+            "voxy/memcpy", "util/memcpy.comp", "default", multiMemcpyShader,
+            List.of(new Binding(0, DescriptorType.STORAGE_BUFFER),
+                    new Binding(1, DescriptorType.STORAGE_BUFFER),
+                    new Binding(2, DescriptorType.STORAGE_BUFFER)));
 
     private void run() {
         if (this.workCounter.get() <= 0) {
@@ -511,7 +531,7 @@ public class AsyncNodeManager {
 
     private IntConsumer tlnAddCallback; private IntConsumer tlnRemoveCallback;
     //Render thread synchronization
-    public void tick(GlBuffer nodeBuffer, NodeCleaner cleaner) {//TODO: dont pass nodeBuffer here??, do something else thats better
+    public void tick(VoxyBuffer nodeBuffer, NodeCleaner cleaner) {//TODO: dont pass nodeBuffer here??, do something else thats better
         if (this.uncaughtException != null) {
             throw new RuntimeException(this.uncaughtException);//Propagate internal exception
         }
@@ -548,23 +568,27 @@ public class AsyncNodeManager {
                 int upCopies = UploadStream.alignUpAlloc(copies*16);
                 int scratchSize = (int) upload.arena.getSize() * 8;
                 int upScratchSize = UploadStream.alignUpAlloc(scratchSize);
-                long ptr = UploadStream.INSTANCE.rawUploadAddress(upScratchSize + upCopies);
-                UnsafeUtil.memcpy(upload.scratchHeaderBuffer.address, UploadStream.INSTANCE.getBaseAddress() + ptr, copies * 16L);
-                UnsafeUtil.memcpy(upload.scratchDataBuffer.address, UploadStream.INSTANCE.getBaseAddress() + ptr + upCopies, scratchSize);
-                UploadStream.INSTANCE.commit();//Commit the buffer
+                VoxyStaging staging = VoxyStaging.instance();
+                long ptr = staging.rawUploadAddress(upScratchSize + upCopies);
+                UnsafeUtil.memcpy(upload.scratchHeaderBuffer.address, staging.uploadBaseAddress() + ptr, copies * 16L);
+                UnsafeUtil.memcpy(upload.scratchDataBuffer.address, staging.uploadBaseAddress() + ptr + upCopies, scratchSize);
+                staging.commit();//Commit the buffer
+
+                VoxyBuffer stagingBuffer = staging.uploadBuffer();
+                VoxyBuffer geometryBuffer = ((BasicSectionGeometryData) this.geometryData).getGeometryBuffer();
 
                 this.multiMemcpy.bind();
-                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, UploadStream.INSTANCE.getRawBufferId(), ptr, upCopies);
-                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 1, UploadStream.INSTANCE.getRawBufferId(), ptr+upCopies, upScratchSize);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, ((BasicSectionGeometryData) this.geometryData).getGeometryBuffer().id);
+                this.multiMemcpy.bindBufferRange(0, stagingBuffer, ptr, upCopies);
+                this.multiMemcpy.bindBufferRange(1, stagingBuffer, ptr+upCopies, upScratchSize);
+                this.multiMemcpy.bindBuffer(2, geometryBuffer);
 
                 if (copies > 500) {
                     Logger.warn("Large amount of copies, lag will probably happen: " + copies);
                 }
 
-                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-                glDispatchCompute(copies, 1, 1);//Execute the copies
-                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                VoxyGpu.memoryBarrier();
+                this.multiMemcpy.dispatch(copies, 1, 1);//Execute the copies
+                VoxyGpu.memoryBarrier();
 
                 TimingStatistics.A.stop();
             }
@@ -575,18 +599,20 @@ public class AsyncNodeManager {
             int count = results.scatterWriteLocationMap.size();//Number of writes, not chunks or uvec4 count
             int chunks = (count+3)/4;
             int streamSize = chunks*80;//80 bytes per chunk, it is guaranteed the buffer is big enough
-            long ptr = UploadStream.INSTANCE.rawUploadAddress(streamSize);//Internally implicitly aligned alloc
-            MemoryUtil.memCopy(results.scatterWriteBuffer.address, UploadStream.INSTANCE.getBaseAddress() + ptr, streamSize);
-            UploadStream.INSTANCE.commit();//Commit the buffer
+            VoxyStaging staging = VoxyStaging.instance();
+            long ptr = staging.rawUploadAddress(streamSize);//Internally implicitly aligned alloc
+            MemoryUtil.memCopy(results.scatterWriteBuffer.address, staging.uploadBaseAddress() + ptr, streamSize);
+            staging.commit();//Commit the buffer
 
+            VoxyBuffer stagingBuffer = staging.uploadBuffer();
             this.scatterWrite.bind();
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, UploadStream.INSTANCE.getRawBufferId(), ptr, UploadStream.alignUpAlloc(streamSize));
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, nodeBuffer.id);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, ((BasicSectionGeometryData) this.geometryData).getMetadataBuffer().id);
-            glUniform1ui(0, count);
-            glMemoryBarrier(GL_UNIFORM_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
-            glDispatchCompute((count+127)/128, 1, 1);
-            glMemoryBarrier(GL_UNIFORM_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
+            this.scatterWrite.bindBufferRange(0, stagingBuffer, ptr, UploadStream.alignUpAlloc(streamSize));
+            this.scatterWrite.bindBuffer(1, nodeBuffer);
+            this.scatterWrite.bindBuffer(2, ((BasicSectionGeometryData) this.geometryData).getMetadataBuffer());
+            this.scatterWrite.uniform1ui(0, count);
+            VoxyGpu.memoryBarrier();
+            this.scatterWrite.dispatch((count+127)/128, 1, 1);
+            VoxyGpu.memoryBarrier();
         }
         TimingStatistics.B.stop();
 
@@ -780,8 +806,8 @@ public class AsyncNodeManager {
             result.scatterWriteBuffer.free();
         }
 
-        this.scatterWrite.free();
-        this.multiMemcpy.free();
+        this.scatterWrite.close();
+        this.multiMemcpy.close();
         this.geometryCache.free();
     }
 

@@ -1,11 +1,25 @@
 package me.cortex.voxy.client.core.rendering.util;
 
+import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.mojang.renderpearl.api.pipeline.UniformType;
 import me.cortex.voxy.client.core.RenderProperties;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.GlFramebuffer;
 import me.cortex.voxy.client.core.gl.GlTexture;
 import me.cortex.voxy.client.core.gl.GlVertexArray;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
+import me.cortex.voxy.client.core.gpu.VoxyFramebuffer;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxySampler;
+import me.cortex.voxy.client.core.gpu.VoxyTexture;
+import me.cortex.voxy.client.core.gpu.VoxyTextureView;
+import me.cortex.voxy.client.core.rendering.post.VulkanFullscreenBlit;
+import net.minecraft.resources.Identifier;
 import org.lwjgl.opengl.GL11;
 
 import static org.lwjgl.opengl.ARBDirectStateAccess.*;
@@ -31,12 +45,22 @@ public class HiZBuffer {
     private int height;
     private final RenderProperties properties;
 
+    private VoxyTexture vkTexture;
+    private VoxyTextureView vkView;
+    private VoxySampler vkSampler;
+    private VulkanFullscreenBlit vkBlit;
+
     public HiZBuffer(RenderProperties properties) {
         this(properties, GL_DEPTH24_STENCIL8);
     }
     public HiZBuffer(RenderProperties properties, int type) {
-        glNamedFramebufferDrawBuffer(this.fb.id, GL_NONE);
         this.type = type;
+        if (VoxyBackend.isVulkan()) {
+            this.hiz = null;
+            this.properties = properties;
+            return;
+        }
+        glNamedFramebufferDrawBuffer(this.fb.id, GL_NONE);
         this.hiz = Shader.make()
                 .apply(properties::apply)
                 .add(ShaderType.VERTEX, "voxy:hiz/blit.vsh")
@@ -117,7 +141,66 @@ public class HiZBuffer {
         glBindVertexArray(0);
     }
 
+    public void buildMipChain(VoxyTextureView source, int width, int height) {
+        if (!VoxyBackend.isVulkan()) {
+            buildMipChain(source.glId(), width, height);
+            return;
+        }
+        int alignedWidth = Integer.highestOneBit(width);
+        int alignedHeight = Integer.highestOneBit(height);
+        if (this.vkTexture == null || this.width != alignedWidth || this.height != alignedHeight) {
+            if (this.vkTexture != null) {
+                this.vkTexture.close();
+                this.vkView.close();
+            }
+            this.levels = (int) Math.ceil(Math.log(Math.max(alignedWidth, alignedHeight)) / Math.log(2));
+            this.vkTexture = VoxyGpu.createTexture(source.format(), this.levels, alignedWidth, alignedHeight, "HiZ");
+            this.vkView = this.vkTexture.createView();
+            this.vkSampler = VoxyGpu.createSampler(false, false, 1);
+            var layout = BindGroupLayout.builder()
+                .withUniform("depthTex", UniformType.COMBINED_IMAGE_SAMPLER)
+                .build();
+            var defines = new java.util.ArrayList<String>();
+            if (this.properties.isReverseZ()) defines.add("USE_REVERSE_Z");
+            if (this.properties.isZero2One()) defines.add("USE_ZERO_ONE_DEPTH");
+            this.vkBlit = new VulkanFullscreenBlit(
+                "hiz", Identifier.parse("voxy:vulkan/hiz/blit-default.vert"),
+                Identifier.parse("voxy:vulkan/hiz/blit-default.frag"),
+                java.util.List.of(layout), 0, java.util.List.of(), new ColorTargetState[0],
+                new DepthStencilState(CompareOp.ALWAYS_PASS, true),
+                PrimitiveTopology.TRIANGLE_FAN, 4, defines);
+            this.width = alignedWidth;
+            this.height = alignedHeight;
+        }
+
+        for (int level = 0; level < this.levels; level++) {
+            VoxyTextureView previous = level == 0 ? source : this.vkTexture.createView(level - 1, 1);
+            VoxyTextureView target = this.vkTexture.createView(level, 1);
+            VoxyFramebuffer framebuffer = VoxyGpu.createFramebuffer("HiZ " + level);
+            framebuffer.attachDepth(target, 0);
+            framebuffer.verify();
+            try (var pass = framebuffer.beginPass()) {
+                this.vkBlit.draw(pass, pipeline -> pipeline.setUniform(pass.pearl(), "depthTex",
+                    previous.pearl(), vkSampler.pearl()));
+            }
+            framebuffer.close();
+            if (level != 0) previous.close();
+            target.close();
+        }
+    }
+
+    public VoxyTextureView getHizTextureView() {
+        return this.vkView;
+    }
+
     public void free() {
+        if (VoxyBackend.isVulkan()) {
+            if (this.vkBlit != null) this.vkBlit.close();
+            if (this.vkSampler != null) this.vkSampler.close();
+            if (this.vkView != null) this.vkView.close();
+            if (this.vkTexture != null) this.vkTexture.close();
+            return;
+        }
         this.fb.free();
         if (this.texture != null) {
             this.texture.free();

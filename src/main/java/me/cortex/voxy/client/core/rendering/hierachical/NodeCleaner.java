@@ -5,11 +5,20 @@ import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.AutoBindingShader;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
-import me.cortex.voxy.client.core.rendering.util.DownloadStream;
+import me.cortex.voxy.client.core.gpu.GlBufferView;
+import me.cortex.voxy.client.core.gpu.VoxyBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyCompute;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline;
+import me.cortex.voxy.client.core.gpu.VoxyStaging;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.Binding;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.DescriptorType;
 import me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.system.MemoryUtil;
+
+import java.util.List;
 
 import static org.lwjgl.opengl.GL30C.glBindBufferRange;
 import static org.lwjgl.opengl.GL42C.glMemoryBarrier;
@@ -32,7 +41,7 @@ public class NodeCleaner {
     static final int OUTPUT_COUNT = 256;
 
 
-    private final AutoBindingShader sorter = Shader.makeAuto(PrintfDebugUtil.PRINTF_processor)
+    private final AutoBindingShader sorterShader = Shader.makeAuto(PrintfDebugUtil.PRINTF_processor)
             .define("WORK_SIZE", SORTING_WORKER_SIZE)
             .define("ELEMS_PER_THREAD", WORK_PER_THREAD)
             .define("OUTPUT_SIZE", OUTPUT_COUNT)
@@ -42,7 +51,7 @@ public class NodeCleaner {
             .add(ShaderType.COMPUTE, "voxy:lod/hierarchical/cleaner/sort_visibility.comp")
             .compile();
 
-    private final AutoBindingShader resultTransformer = Shader.makeAuto()
+    private final AutoBindingShader resultTransformerShader = Shader.makeAuto()
             .define("OUTPUT_SIZE", OUTPUT_COUNT)
             .define("MIN_ID_BUFFER_BINDING", 0)
             .define("NODE_BUFFER_BINDING", 1)
@@ -51,15 +60,33 @@ public class NodeCleaner {
             .add(ShaderType.COMPUTE, "voxy:lod/hierarchical/cleaner/result_transformer.comp")
             .compile();
 
-    private final AutoBindingShader batchClear = Shader.makeAuto()
+    private final AutoBindingShader batchClearShader = Shader.makeAuto()
             .define("VISIBILITY_BUFFER_BINDING", 0)
             .define("LIST_BUFFER_BINDING", 1)
             .add(ShaderType.COMPUTE, "voxy:lod/hierarchical/cleaner/batch_visibility_set.comp")
             .compile();
 
+    private final VoxyComputePipeline sorter = VoxyCompute.create(
+            "voxy/sort_visibility", "lod/hierarchical/cleaner/sort_visibility.comp", "default", sorterShader,
+            List.of(new Binding(1, DescriptorType.STORAGE_BUFFER),
+                    new Binding(2, DescriptorType.STORAGE_BUFFER),
+                    new Binding(3, DescriptorType.STORAGE_BUFFER)));
 
-    final GlBuffer visibilityBuffer;
-    private final GlBuffer outputBuffer = new GlBuffer(OUTPUT_COUNT*4+OUTPUT_COUNT*8);//Scratch + output
+    private final VoxyComputePipeline resultTransformer = VoxyCompute.create(
+            "voxy/result_transformer", "lod/hierarchical/cleaner/result_transformer.comp", "default", resultTransformerShader,
+            List.of(new Binding(0, DescriptorType.STORAGE_BUFFER),
+                    new Binding(1, DescriptorType.STORAGE_BUFFER),
+                    new Binding(2, DescriptorType.STORAGE_BUFFER),
+                    new Binding(3, DescriptorType.STORAGE_BUFFER)));
+
+    private final VoxyComputePipeline batchClear = VoxyCompute.create(
+            "voxy/batch_visibility_set", "lod/hierarchical/cleaner/batch_visibility_set.comp", "default", batchClearShader,
+            List.of(new Binding(0, DescriptorType.STORAGE_BUFFER),
+                    new Binding(1, DescriptorType.STORAGE_BUFFER)));
+
+
+    final VoxyBuffer visibilityBuffer;
+    private final VoxyBuffer outputBuffer = VoxyGpu.createBuffer(OUTPUT_COUNT*4L+OUTPUT_COUNT*8, "Voxy cleaner output");
 
     private final AsyncNodeManager nodeManager;
     int visibilityId = 0;
@@ -67,15 +94,15 @@ public class NodeCleaner {
 
     public NodeCleaner(AsyncNodeManager nodeManager) {
         this.nodeManager = nodeManager;
-        this.visibilityBuffer = new GlBuffer(nodeManager.maxNodeCount*4L).zero();
+        this.visibilityBuffer = VoxyGpu.createBuffer(nodeManager.maxNodeCount*4L, "Voxy visibility");
         this.visibilityBuffer.fill(-1);
 
-        this.batchClear
-                .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer);
+        this.batchClearShader
+                .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer.glBuffer());
 
-        this.sorter
-                .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer)
-                .ssbo("OUTPUT_BUFFER_BINDING", this.outputBuffer);
+        this.sorterShader
+                .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer.glBuffer())
+                .ssbo("OUTPUT_BUFFER_BINDING", this.outputBuffer.glBuffer());
 
         /*
         this.nodeManager.setClear(new NodeManager.ICleaner() {
@@ -88,7 +115,7 @@ public class NodeCleaner {
             @Override
             public void move(int from, int to) {
                 NodeCleaner.this.allocIds.remove(to);
-                glCopyNamedBufferSubData(NodeCleaner.this.visibilityBuffer.id, NodeCleaner.this.visibilityBuffer.id, 4L*from, 4L*to, 4);
+                glCopyNamedBufferSubData(NodeCleaner.this.visibilityBuffer.glId(), NodeCleaner.this.visibilityBuffer.glId(), 4L*from, 4L*to, 4);
             }
 
             @Override
@@ -101,33 +128,38 @@ public class NodeCleaner {
     }
 
 
-    public void tick(GlBuffer nodeDataBuffer) {
+    public void tick(VoxyBuffer nodeDataBuffer) {
         this.visibilityId++;
         if (this.shouldCleanGeometry()) {
             this.outputBuffer.fill(this.nodeManager.maxNodeCount - 2);//TODO: maybe dont set to zero??
 
+            VoxyBuffer nodeData = nodeDataBuffer;
+            VoxyBuffer out = this.outputBuffer;
+            VoxyBuffer vis = this.visibilityBuffer;
+
             this.sorter.bind();
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, nodeDataBuffer.id);
+            this.sorter.bindBuffer(3, nodeData);
 
             //TODO: choose whether this is in nodeSpace or section/geometryId space
             //
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            VoxyGpu.memoryBarrier();
             //This should (IN THEORY naturally align its self to the pow2 max boarder, if not... well undefined behavior is ok right?)
-            glDispatchCompute((this.nodeManager.getCurrentMaxNodeId() + (SORTING_WORKER_SIZE*WORK_PER_THREAD) - 1) / (SORTING_WORKER_SIZE*WORK_PER_THREAD), 1, 1);
+            this.sorter.dispatch((this.nodeManager.getCurrentMaxNodeId() + (SORTING_WORKER_SIZE*WORK_PER_THREAD) - 1) / (SORTING_WORKER_SIZE*WORK_PER_THREAD), 1, 1);
 
             this.resultTransformer.bind();
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, this.outputBuffer.id, 0, 4 * OUTPUT_COUNT);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, nodeDataBuffer.id);
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, this.outputBuffer.id, 4 * OUTPUT_COUNT, 8 * OUTPUT_COUNT);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, this.visibilityBuffer.id);
-            glUniform1ui(0, this.visibilityId);
+            this.resultTransformer.bindBufferRange(0, out, 0, 4 * OUTPUT_COUNT);
+            this.resultTransformer.bindBuffer(1, nodeData);
+            this.resultTransformer.bindBufferRange(2, out, 4 * OUTPUT_COUNT, 8 * OUTPUT_COUNT);
+            this.resultTransformer.bindBuffer(3, vis);
+            this.resultTransformer.uniform1ui(0, this.visibilityId);
 
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-            glDispatchCompute(1, 1, 1);
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            VoxyGpu.memoryBarrier();
+            this.resultTransformer.dispatch(1, 1, 1);
+            VoxyGpu.memoryBarrier();
 
-            DownloadStream.INSTANCE.download(this.outputBuffer, 4 * OUTPUT_COUNT, 8 * OUTPUT_COUNT,
-                    buffer -> this.nodeManager.submitRemoveBatch(buffer.copy())//Copy into buffer and emit to node manager
+            VoxyStaging.instance().download(this.outputBuffer, 4 * OUTPUT_COUNT, 8 * OUTPUT_COUNT,
+                    (addr, size) -> this.nodeManager.submitRemoveBatch(
+                        me.cortex.voxy.common.util.MemoryBuffer.createUntrackedUnfreeableRawFrom(addr, size).copy())
             );
         }
     }
@@ -146,28 +178,29 @@ public class NodeCleaner {
     public void updateIds(IntOpenHashSet collection) {
         if (!collection.isEmpty()) {
             int count = collection.size();
-            long addr = UploadStream.INSTANCE.rawUploadAddress(count*4);//Internally does upsizing alignement
+            VoxyStaging staging = VoxyStaging.instance();
+            long addr = staging.rawUploadAddress(count*4);//Internally does upsizing alignement
 
-            long ptr = UploadStream.INSTANCE.getBaseAddress() + addr;
+            long ptr = staging.uploadBaseAddress() + addr;
             var iter = collection.iterator();
             while (iter.hasNext()) {
                 MemoryUtil.memPutInt(ptr, iter.nextInt()); ptr+=4;
             }
-            UploadStream.INSTANCE.commit();
+            staging.commit();
 
             this.batchClear.bind();
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 1, UploadStream.INSTANCE.getRawBufferId(), addr, UploadStream.alignUpAlloc(count*4));
-            glUniform1ui(0, count);
-            glUniform1ui(1, this.visibilityId);
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-            glDispatchCompute((count+127)/128, 1, 1);
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            this.batchClear.bindBufferRange(1, staging.uploadBuffer(), addr, UploadStream.alignUpAlloc(count*4));
+            this.batchClear.uniform1ui(0, count);
+            this.batchClear.uniform1ui(1, this.visibilityId);
+            VoxyGpu.memoryBarrier();
+            this.batchClear.dispatch((count+127)/128, 1, 1);
+            VoxyGpu.memoryBarrier();
         }
     }
 
     private void dumpDebugData() {
         int[] outData = new int[OUTPUT_COUNT*3];
-        ARBDirectStateAccess.glGetNamedBufferSubData(this.outputBuffer.id, 0, outData);
+        ARBDirectStateAccess.glGetNamedBufferSubData(this.outputBuffer.glId(), 0, outData);
         for(int i =0;i < OUTPUT_COUNT; i++) {
             System.out.println(outData[i]);
         }
@@ -177,15 +210,15 @@ public class NodeCleaner {
             System.out.println(data[i*2+OUTPUT_COUNT]+", "+data[i*2+OUTPUT_COUNT+1]);
         }*/
         int[] visData = new int[(int) (this.visibilityBuffer.size()/4)];
-        ARBDirectStateAccess.glGetNamedBufferSubData(this.visibilityBuffer.id, 0, visData);
+        ARBDirectStateAccess.glGetNamedBufferSubData(this.visibilityBuffer.glId(), 0, visData);
         int a = 0;
     }
 
     public void free() {
-        this.sorter.free();
-        this.visibilityBuffer.free();
-        this.outputBuffer.free();
-        this.batchClear.free();
-        this.resultTransformer.free();
+        this.sorter.close();
+        this.visibilityBuffer.close();
+        this.outputBuffer.close();
+        this.batchClear.close();
+        this.resultTransformer.close();
     }
 }

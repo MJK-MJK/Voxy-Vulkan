@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.gl;
 
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
 import me.cortex.voxy.common.Logger;
 import org.lwjgl.opengl.GL;
@@ -55,6 +56,31 @@ public class Capabilities {
     public final boolean hasBrokenDepthSampler;
 
     public Capabilities() {
+        // RenderPearl has already selected the backend before Voxy initializes.
+        // Vulkan exposes the capabilities Voxy needs through SPIR-V; querying
+        // the OpenGL capability set here would be an illegal GL call.
+        if (VoxyBackend.isVulkan()) {
+            this.sparseBuffer = false;
+            this.compute = true;
+            this.indirectParameters = true;
+            this.repFragTest = false;
+            this.meshShaders = false;
+            this.canQueryGpuMemory = false;
+            this.INT64_t = true;
+            this.subgroup = true;
+            this.ssboMaxSize = 1L << 32;
+            this.ssboBindingAlignment = 256;
+            this.isMesa = false;
+            this.isIntel = false;
+            this.isNvidia = false;
+            this.isAmd = false;
+            this.nvBarryCoords = false;
+            this.hasBrokenDepthSampler = false;
+            this.totalDedicatedMemory = -1;
+            this.totalDynamicMemory = -1;
+            return;
+        }
+
         var cap = GL.getCapabilities();
         this.sparseBuffer = cap.GL_ARB_sparse_buffer;
         this.compute = cap.glDispatchComputeIndirect != 0;

@@ -4,11 +4,22 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import me.cortex.voxy.client.RenderStatistics;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.AutoBindingShader;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderLoader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
+import me.cortex.voxy.client.core.gpu.GlBufferView;
+import me.cortex.voxy.client.core.gpu.VoxyBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyCompute;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxySampler;
+import me.cortex.voxy.client.core.gpu.VoxyStaging;
+import me.cortex.voxy.client.core.gpu.VoxyTextureView;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.Binding;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.DescriptorType;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.building.RenderGenerationService;
 import me.cortex.voxy.client.core.rendering.util.DownloadStream;
@@ -19,6 +30,7 @@ import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 
 import static me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil.PRINTF_processor;
@@ -46,21 +58,22 @@ public class HierarchicalOcclusionTraverser {
     private final NodeCleaner nodeCleaner;
     private final RenderGenerationService meshGen;
 
-    private final GlBuffer requestBuffer;
+    private final VoxyBuffer requestBuffer;
 
-    private final GlBuffer nodeBuffer;
-    private final GlBuffer uniformBuffer = new GlBuffer(1024).zero();
-    private final GlBuffer statisticsBuffer = new GlBuffer(1024).zero();
+    private final VoxyBuffer nodeBuffer;
+    private final VoxyBuffer uniformBuffer = VoxyGpu.createBuffer(1024, "Voxy traversal uniforms");
+    private final VoxyBuffer statisticsBuffer = VoxyGpu.createBuffer(1024, "Voxy traversal statistics");
 
 
     private int topNodeCount;
     private final Int2IntOpenHashMap topNode2idxMapping = new Int2IntOpenHashMap();//Used to store mapping from TLN to array index
     private final int[] idx2topNodeMapping = new int[MAX_QUEUE_SIZE];//Used to map idx to TLN id
-    private final GlBuffer topNodeIds = new GlBuffer(MAX_QUEUE_SIZE*4).zero();
-    private final GlBuffer queueMetaBuffer = new GlBuffer(4*4*MAX_ITERATIONS).zero();
-    private final GlBuffer scratchQueueA = new GlBuffer(MAX_QUEUE_SIZE*4).zero();
-    private final GlBuffer scratchQueueB = new GlBuffer(MAX_QUEUE_SIZE*4).zero();
+    private final VoxyBuffer topNodeIds = VoxyGpu.createBuffer(MAX_QUEUE_SIZE*4L, "Voxy top-level nodes");
+    private final VoxyBuffer queueMetaBuffer = VoxyGpu.createBuffer(4L*4*MAX_ITERATIONS, "Voxy traversal queue meta");
+    private final VoxyBuffer scratchQueueA = VoxyGpu.createBuffer(MAX_QUEUE_SIZE*4L, "Voxy traversal scratch A");
+    private final VoxyBuffer scratchQueueB = VoxyGpu.createBuffer(MAX_QUEUE_SIZE*4L, "Voxy traversal scratch B");
 
+    private static final int HIZ_BINDING = 0;
     private static int BINDING_COUNTER = 1;
     private static final int SCENE_UNIFORM_BINDING = BINDING_COUNTER++;
     private static final int REQUEST_QUEUE_BINDING = BINDING_COUNTER++;
@@ -73,9 +86,9 @@ public class HierarchicalOcclusionTraverser {
     private static final int RENDER_TRACKER_BINDING = BINDING_COUNTER++;
     private static final int STATISTICS_BUFFER_BINDING = BINDING_COUNTER++;
 
-    private final int hizSampler = glGenSamplers();
+    private final VoxySampler hizSampler = VoxyGpu.createSampler(false, false, 1);
 
-    private AutoBindingShader traversal;
+    private VoxyComputePipeline traversal;
 
     private AbstractRenderPipeline pipeline;//Used to bind shader taa uniforms
 
@@ -83,14 +96,15 @@ public class HierarchicalOcclusionTraverser {
         this.nodeCleaner = nodeCleaner;
         this.nodeManager = nodeManager;
         this.meshGen = meshGen;
-        this.requestBuffer = new GlBuffer(MAX_REQUEST_QUEUE_SIZE*8L+8).zero();
-        this.nodeBuffer = new GlBuffer(nodeManager.maxNodeCount*16L).fill(-1);
-
-
-        glSamplerParameteri(this.hizSampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
-        glSamplerParameteri(this.hizSampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glSamplerParameteri(this.hizSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glSamplerParameteri(this.hizSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        this.requestBuffer = VoxyGpu.createBuffer(MAX_REQUEST_QUEUE_SIZE*8L+8, "Voxy traversal requests");
+        this.nodeBuffer = VoxyGpu.createBuffer(nodeManager.maxNodeCount*16L, "Voxy node data");
+        this.nodeBuffer.fill(-1);
+        this.uniformBuffer.zero();
+        this.statisticsBuffer.zero();
+        this.topNodeIds.zero();
+        this.queueMetaBuffer.zero();
+        this.scratchQueueA.zero();
+        this.scratchQueueB.zero();
 
         this.topNode2idxMapping.defaultReturnValue(-1);
         this.nodeManager.setTLNAddRemoveCallbacks(this::addTLN, this::remTLN);
@@ -103,7 +117,7 @@ public class HierarchicalOcclusionTraverser {
             scr += "\n\n\n" + taa;
             this.pipeline = pipeline;
         }
-        this.traversal = Shader.makeAuto(PRINTF_processor)
+        AutoBindingShader traversalShader = Shader.makeAuto(PRINTF_processor)
             .apply(pipeline.properties::apply)
             .defineIf("DEBUG", HIERARCHICAL_SHADER_DEBUG)
             .define("MAX_ITERATIONS", MAX_ITERATIONS)
@@ -132,14 +146,38 @@ public class HierarchicalOcclusionTraverser {
             .addSource(ShaderType.COMPUTE, scr)
             .compile();
 
+        // Keep the original static bindings alive on the GL AutoBindingShader.
+        traversalShader
+                .ubo("SCENE_UNIFORM_BINDING", this.uniformBuffer.glBuffer())
+                .ssbo("REQUEST_QUEUE_BINDING", this.requestBuffer.glBuffer())
+                .ssbo("NODE_DATA_BINDING", this.nodeBuffer.glBuffer())
+                .ssbo("NODE_QUEUE_META_BINDING", this.queueMetaBuffer.glBuffer())
+                .ssbo("RENDER_TRACKER_BINDING", this.nodeCleaner.visibilityBuffer.glBuffer())
+                .ssboIf("STATISTICS_BUFFER_BINDING", this.statisticsBuffer.glBuffer());
 
-        this.traversal
-                .ubo("SCENE_UNIFORM_BINDING", this.uniformBuffer)
-                .ssbo("REQUEST_QUEUE_BINDING", this.requestBuffer)
-                .ssbo("NODE_DATA_BINDING", this.nodeBuffer)
-                .ssbo("NODE_QUEUE_META_BINDING", this.queueMetaBuffer)
-                .ssbo("RENDER_TRACKER_BINDING", this.nodeCleaner.visibilityBuffer)
-                .ssboIf("STATISTICS_BUFFER_BINDING", this.statisticsBuffer);
+        // Select the precompiled SPIR-V variant matching the runtime defines.
+        String variant = "default";
+        if (RenderStatistics.enabled) variant = "statistics";
+        else if (HIERARCHICAL_SHADER_DEBUG) variant = "debug";
+        else if (taa != null) variant = "taa";
+
+        var bindings = new java.util.ArrayList<Binding>();
+        bindings.add(new Binding(HIZ_BINDING, DescriptorType.COMBINED_IMAGE_SAMPLER));
+        bindings.add(new Binding(SCENE_UNIFORM_BINDING, DescriptorType.UNIFORM_BUFFER));
+        bindings.add(new Binding(REQUEST_QUEUE_BINDING, DescriptorType.STORAGE_BUFFER));
+        bindings.add(new Binding(RENDER_QUEUE_BINDING, DescriptorType.STORAGE_BUFFER));
+        bindings.add(new Binding(NODE_DATA_BINDING, DescriptorType.STORAGE_BUFFER));
+        bindings.add(new Binding(NODE_QUEUE_META_BINDING, DescriptorType.STORAGE_BUFFER));
+        bindings.add(new Binding(NODE_QUEUE_SOURCE_BINDING, DescriptorType.STORAGE_BUFFER));
+        bindings.add(new Binding(NODE_QUEUE_SINK_BINDING, DescriptorType.STORAGE_BUFFER));
+        bindings.add(new Binding(RENDER_TRACKER_BINDING, DescriptorType.STORAGE_BUFFER));
+        if (RenderStatistics.enabled) {
+            bindings.add(new Binding(STATISTICS_BUFFER_BINDING, DescriptorType.STORAGE_BUFFER));
+        }
+
+        this.traversal = VoxyCompute.create(
+            "voxy/traversal", "lod/hierarchical/traversal_dev.comp", variant,
+            traversalShader, bindings);
     }
 
     private void addTLN(int id) {
@@ -148,10 +186,8 @@ public class HierarchicalOcclusionTraverser {
             throw new IllegalStateException("Top level node count greater than capacity");
         }
 
-        //Use clear buffer, yes know is a bad idea, TODO: replace
         //Add the new top level node to the queue
-        MemoryUtil.memPutInt(SCRATCH, id);
-        nglClearNamedBufferSubData(this.topNodeIds.id, GL_R32UI, aid * 4L, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, SCRATCH);
+        this.topNodeIds.clearUInt(aid * 4L, id);
 
         if (this.topNode2idxMapping.put(id, aid) != -1) {
             throw new IllegalStateException();
@@ -181,8 +217,7 @@ public class HierarchicalOcclusionTraverser {
             throw new IllegalStateException();
 
         //Move it server side, from end to new idx
-        MemoryUtil.memPutInt(SCRATCH, endTLNId);
-        nglClearNamedBufferSubData(this.topNodeIds.id, GL_R32UI, idx*4L, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, SCRATCH);
+        this.topNodeIds.clearUInt(idx * 4L, endTLNId);
     }
 
     private static void setFrustum(Viewport<?> viewport, long ptr) {
@@ -193,7 +228,7 @@ public class HierarchicalOcclusionTraverser {
     }
 
     private void uploadUniform(Viewport<?> viewport) {
-        long ptr = UploadStream.INSTANCE.upload(this.uniformBuffer, 0, 1024);
+        long ptr = VoxyStaging.instance().upload(this.uniformBuffer, 0, 1024);
 
         viewport.MVP.getToAddress(ptr); ptr += 4*4*4;
 
@@ -232,12 +267,8 @@ public class HierarchicalOcclusionTraverser {
     }
 
     private void bindings(Viewport<?> viewport) {
-        glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, this.queueMetaBuffer.id);
-
-        //Bind the hiz buffer
-        glBindTextureUnit(0, viewport.hiZBuffer.getHizTextureId());
-        glBindSampler(0, this.hizSampler);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, RENDER_QUEUE_BINDING, viewport.getRenderList().id);
+        this.traversal.bindTexture(HIZ_BINDING, viewport.hiZBuffer.getHizTextureView(), this.hizSampler);
+        this.traversal.bindBuffer(RENDER_QUEUE_BINDING, viewport.getRenderList());
     }
 
     public void doTraversal(Viewport<?> viewport) {
@@ -250,14 +281,12 @@ public class HierarchicalOcclusionTraverser {
         //Bind shader uniforms for taa if we have a pipeline
         if (this.pipeline != null) this.pipeline.bindUniforms();
 
-        PrintfDebugUtil.bind();
-
         if (RenderStatistics.enabled) {
             this.statisticsBuffer.zero();
         }
 
         //Clear the render output counter
-        nglClearNamedBufferSubData(viewport.getRenderList().id, GL_R32UI, 0, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, 0);
+        viewport.getRenderList().clearUInt(0, 0);
 
         //Traverse
         this.traverseInternal();
@@ -265,32 +294,20 @@ public class HierarchicalOcclusionTraverser {
         this.downloadResetRequestQueue();
 
         if (RenderStatistics.enabled) {
-            DownloadStream.INSTANCE.download(this.statisticsBuffer, down->{
+            VoxyStaging.instance().download(this.statisticsBuffer, (addr, size) -> {
                 for (int i = 0; i < MAX_ITERATIONS; i++) {
-                    RenderStatistics.hierarchicalTraversalCounts[i] = MemoryUtil.memGetInt(down.address+i*4L);
+                    RenderStatistics.hierarchicalTraversalCounts[i] = MemoryUtil.memGetInt(addr+i*4L);
                 }
 
                 for (int i = 0; i < MAX_ITERATIONS; i++) {
-                    RenderStatistics.hierarchicalRenderSections[i] = MemoryUtil.memGetInt(down.address+MAX_ITERATIONS*4L+i*4L);
+                    RenderStatistics.hierarchicalRenderSections[i] = MemoryUtil.memGetInt(addr+MAX_ITERATIONS*4L+i*4L);
                 }
             });
         }
 
-        //Bind the hiz buffer
-        glBindSampler(0, 0);
-        glBindTextureUnit(0, 0);
     }
 
     private void traverseInternal() {
-        {
-            //Fix mesa bug
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-            glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
-        }
-
         int firstDispatchSize = (this.topNodeCount+(1<<LOCAL_WORK_SIZE_BITS)-1)>>LOCAL_WORK_SIZE_BITS;
         /*
         //prime the queue Todo: maybe move after the traversal? cause then it is more efficient work since it doesnt need to wait for this before starting?
@@ -299,8 +316,14 @@ public class HierarchicalOcclusionTraverser {
         //Set the first entry
         glClearNamedBufferSubData(this.queueMetaBuffer.id, GL_RGBA32UI, 0, 16, GL_RGBA, GL_UNSIGNED_INT, new int[]{firstDispatchSize,1,1,initialQueueSize});
          */
+        VoxyStaging staging = VoxyStaging.instance();
+        VoxyBuffer queueMeta = this.queueMetaBuffer;
+        VoxyBuffer topNodeIds = this.topNodeIds;
+        VoxyBuffer scratchA = this.scratchQueueA;
+        VoxyBuffer scratchB = this.scratchQueueB;
+        VoxyBuffer dispatchIndirect = queueMeta;
         {//TODO:FIXME: THIS IS BULLSHIT BY INTEL need to fix the clearing
-            long ptr = UploadStream.INSTANCE.upload(this.queueMetaBuffer, 0, 16*MAX_ITERATIONS);
+            long ptr = staging.upload(queueMeta, 0, 16*MAX_ITERATIONS);
             MemoryUtil.memPutInt(ptr +  0, firstDispatchSize);
             MemoryUtil.memPutInt(ptr +  4, 1);
             MemoryUtil.memPutInt(ptr +  8, 1);
@@ -311,46 +334,46 @@ public class HierarchicalOcclusionTraverser {
                 MemoryUtil.memPutInt(ptr + (i*16)+ 8, 1);
                 MemoryUtil.memPutInt(ptr + (i*16)+12, 0);
             }
-            UploadStream.INSTANCE.commit();
+            staging.commit();
         }
 
         //Execute first iteration
-        glUniform1ui(NODE_QUEUE_INDEX_BINDING, 0);
+        setQueueIndex(0);
 
         //Use the top node id buffer
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, NODE_QUEUE_SOURCE_BINDING, this.topNodeIds.id);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, NODE_QUEUE_SINK_BINDING, this.scratchQueueB.id);
+        this.traversal.bindBuffer(NODE_QUEUE_SOURCE_BINDING, topNodeIds);
+        this.traversal.bindBuffer(NODE_QUEUE_SINK_BINDING, scratchB);
 
         //Dont need to use indirect to dispatch the first iteration
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_COMMAND_BARRIER_BIT|GL_BUFFER_UPDATE_BARRIER_BIT);
+        VoxyGpu.memoryBarrier();
         if (firstDispatchSize!=0) {
             //for some reason amd driver loves spitting out errors when its 0 (even tho it should just ignore it afak) so we do it ourselves
-            glDispatchCompute(firstDispatchSize, 1,1);
+            this.traversal.dispatch(firstDispatchSize, 1,1);
         }
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_COMMAND_BARRIER_BIT);
+        VoxyGpu.memoryBarrier();
 
         //Dispatch max iterations
         for (int iter = 1; iter < MAX_ITERATIONS; iter++) {
-            glUniform1ui(NODE_QUEUE_INDEX_BINDING, iter);
+            setQueueIndex(iter);
 
             //Flipflop buffers
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, NODE_QUEUE_SOURCE_BINDING, ((iter & 1) == 0 ? this.scratchQueueA : this.scratchQueueB).id);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, NODE_QUEUE_SINK_BINDING, ((iter & 1) == 0 ? this.scratchQueueB : this.scratchQueueA).id);
+            this.traversal.bindBuffer(NODE_QUEUE_SOURCE_BINDING, ((iter & 1) == 0 ? scratchA : scratchB));
+            this.traversal.bindBuffer(NODE_QUEUE_SINK_BINDING, ((iter & 1) == 0 ? scratchB : scratchA));
 
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+            VoxyGpu.memoryBarrier();
 
             //Dispatch and barrier
-            glDispatchComputeIndirect(iter * 4 * 4);
+            this.traversal.dispatchIndirect(dispatchIndirect, iter * 4 * 4);
         }
 
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+        VoxyGpu.memoryBarrier();
     }
 
 
     private void downloadResetRequestQueue() {
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        DownloadStream.INSTANCE.download(this.requestBuffer, this::forwardDownloadResult);
-        nglClearNamedBufferSubData(this.requestBuffer.id, GL_R32UI, 0, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, 0);
+        VoxyGpu.memoryBarrier();
+        VoxyStaging.instance().download(this.requestBuffer, this::forwardDownloadResult);
+        this.requestBuffer.clearUInt(0, 0);
     }
 
     private void forwardDownloadResult(long ptr, long size) {
@@ -379,24 +402,34 @@ public class HierarchicalOcclusionTraverser {
         }
     }
 
-    public GlBuffer getNodeBuffer() {
+    public VoxyBuffer getNodeBuffer() {
         return this.nodeBuffer;
     }
 
     public void free() {
-        if (this.traversal != null) this.traversal.free();
-        this.requestBuffer.free();
-        this.nodeBuffer.free();
-        this.uniformBuffer.free();
-        this.statisticsBuffer.free();
-        this.queueMetaBuffer.free();
-        this.topNodeIds.free();
-        this.scratchQueueA.free();
-        this.scratchQueueB.free();
-        glDeleteSamplers(this.hizSampler);
+        if (this.traversal != null) this.traversal.close();
+        this.requestBuffer.close();
+        this.nodeBuffer.close();
+        this.uniformBuffer.close();
+        this.statisticsBuffer.close();
+        this.queueMetaBuffer.close();
+        this.topNodeIds.close();
+        this.scratchQueueA.close();
+        this.scratchQueueB.close();
+        this.hizSampler.close();
     }
 
     private static final long SCRATCH = MemoryUtil.nmemAlloc(32);//32 bytes of scratch memory
+
+    private void setQueueIndex(int index) {
+        if (VoxyBackend.isVulkan()) {
+            ByteBuffer data = ByteBuffer.allocateDirect(4).order(java.nio.ByteOrder.nativeOrder());
+            data.putInt(index).flip();
+            this.traversal.pushConstants(data);
+        } else {
+            this.traversal.uniform1ui(NODE_QUEUE_INDEX_BINDING, index);
+        }
+    }
 
     public void addDebug(List<String> debug) {
         //Conditionally add debug

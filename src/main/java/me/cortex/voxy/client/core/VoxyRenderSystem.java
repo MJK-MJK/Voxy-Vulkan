@@ -116,13 +116,17 @@ public class VoxyRenderSystem {
                 this.renderGen = new RenderGenerationService(world, this.modelService, sm, IUsesMeshlets.class.isAssignableFrom(backendFactory.clz()));
 
 
-                this.geometryData = new BasicSectionGeometryData(1<<20, RenderResourceReuse.getOrCreateGeometryBuffer());
-
-                if (((BasicSectionGeometryData)this.geometryData).isExternalGeometryBuffer) {
-                    var buffer = ((BasicSectionGeometryData)this.geometryData).getGeometryBuffer();
-                    this.geoRef = GlobalCleaner.CLEANER.register(this.geometryData,() -> RenderResourceReuse.giveBackGeometryBuffer(buffer));
-                } else {
+                if (VoxyBackend.isVulkan()) {
+                    this.geometryData = new BasicSectionGeometryData(1<<20, 512L*1024*1024);
                     this.geoRef = null;
+                } else {
+                    this.geometryData = new BasicSectionGeometryData(1<<20, RenderResourceReuse.getOrCreateGeometryBuffer());
+                    if (((BasicSectionGeometryData)this.geometryData).isExternalGeometryBuffer) {
+                        var buffer = ((BasicSectionGeometryData)this.geometryData).getGeometryBuffer().glBuffer();
+                        this.geoRef = GlobalCleaner.CLEANER.register(this.geometryData,() -> RenderResourceReuse.giveBackGeometryBuffer(buffer));
+                    } else {
+                        this.geoRef = null;
+                    }
                 }
 
                 this.nodeManager = new AsyncNodeManager(1 << 21, this.geometryData, this.renderGen);

@@ -1,0 +1,178 @@
+{
+  "globalDefines": {
+    "IS_WINDOWS": ""
+  },
+  "variants": [
+    {"source": "chunkoutline/outline.fsh", "stage": "frag", "name": "default"},
+    {"source": "chunkoutline/outline.vsh", "stage": "vert", "name": "default"},
+    {"source": "chunkoutline/outline.vsh", "stage": "vert", "name": "taa", "defines": {"TAA": ""}, "epilogue": "vec2 getTAA() { return vec2(0.0); }"},
+    {"source": "hiz/blit.vsh", "stage": "vert", "name": "default"},
+    {"source": "hiz/blit.fsh", "stage": "frag", "name": "default"},
+    {"source": "hiz/blit.vsh", "stage": "vert", "name": "output_colour", "defines": {"OUTPUT_COLOUR": ""}},
+    {"source": "hiz/blit.fsh", "stage": "frag", "name": "output_colour", "defines": {"OUTPUT_COLOUR": ""}},
+    {"source": "hiz/hiz.comp", "stage": "comp", "name": "default"},
+
+    {"source": "lod/gl46/buildtranslucents.comp", "stage": "comp", "name": "default", "defines": {
+      "TRANSLUCENT_WRITE_BASE": 1024,
+      "TRANSLUCENT_OFFSET": 400000,
+      "MAX_QUADS_PER_DRAW": 16380,
+      "TRANSLUCENT_DISTANCE_BUFFER_BINDING": 5
+    }},
+    {"source": "lod/gl46/cmdgen.comp", "stage": "comp", "name": "default", "defines": {
+      "TRANSLUCENT_WRITE_BASE": 1024,
+      "TEMPORAL_OFFSET": 500000,
+      "MAX_QUADS_PER_DRAW": 16380,
+      "TRANSLUCENT_DISTANCE_BUFFER_BINDING": 7
+    }},
+    {"source": "lod/gl46/cmdgen.comp", "stage": "comp", "name": "statistics", "defines": {
+      "TRANSLUCENT_WRITE_BASE": 1024,
+      "TEMPORAL_OFFSET": 500000,
+      "MAX_QUADS_PER_DRAW": 16380,
+      "TRANSLUCENT_DISTANCE_BUFFER_BINDING": 7,
+      "HAS_STATISTICS": "",
+      "STATISTICS_BUFFER_BINDING": 8
+    }},
+    {"source": "lod/gl46/cull/raster.frag", "stage": "frag", "name": "default"},
+    {"source": "lod/gl46/cull/raster.vert", "stage": "vert", "name": "default"},
+    {"source": "lod/gl46/cull/raster.vert", "stage": "vert", "name": "taa", "defines": {"TAA": ""}, "epilogue": "vec2 getTAA() { return vec2(0.0); }"},
+    {"source": "lod/gl46/prep.comp", "stage": "comp", "name": "default"},
+    {"source": "lod/gl46/quads.frag", "stage": "frag", "name": "opaque"},
+    {"source": "lod/gl46/quads.frag", "stage": "frag", "name": "translucent", "defines": {"TRANSLUCENT": ""}},
+    {"source": "lod/gl46/quads.frag", "stage": "frag", "name": "patched", "defines": {"PATCHED_SHADER": ""}, "epilogue": "void voxy_emitFragment(VoxyFragmentParameters parameters) {}"},
+    {"source": "lod/gl46/quads3.vert", "stage": "vert", "name": "default", "defines": {
+      "NO_SHADE_FACE_TINT": 0.944,
+      "UP_FACE_TINT": 1.0,
+      "DOWN_FACE_TINT": 0.5,
+      "Z_AXIS_FACE_TINT": 0.8,
+      "X_AXIS_FACE_TINT": 0.6
+    }},
+    {"source": "lod/gl46/quads3.vert", "stage": "vert", "name": "taa_patch", "defines": {
+      "NO_SHADE_FACE_TINT": 0.944,
+      "UP_FACE_TINT": 1.0,
+      "DOWN_FACE_TINT": 0.5,
+      "Z_AXIS_FACE_TINT": 0.8,
+      "X_AXIS_FACE_TINT": 0.6,
+      "TAA_PATCH": ""
+    }, "epilogue": "vec2 taaShift() { return vec2(0.0); }"},
+    {"source": "lod/gl46/test/raw.frag", "stage": "frag", "name": "default"},
+    {"source": "lod/gl46/test/raw.vert", "stage": "vert", "name": "default", "extraImports": ["voxy:lod/section.glsl"]},
+
+    {"source": "lod/hierarchical/cleaner/batch_visibility_set.comp", "stage": "comp", "name": "default", "defines": {
+      "VISIBILITY_BUFFER_BINDING": 0,
+      "LIST_BUFFER_BINDING": 1
+    }},
+    {"source": "lod/hierarchical/cleaner/result_transformer.comp", "stage": "comp", "name": "default", "defines": {
+      "OUTPUT_SIZE": 256,
+      "MIN_ID_BUFFER_BINDING": 0,
+      "NODE_BUFFER_BINDING": 1,
+      "OUTPUT_BUFFER_BINDING": 2,
+      "VISIBILITY_BUFFER_BINDING": 3
+    }},
+    {"source": "lod/hierarchical/cleaner/sort_visibility.comp", "stage": "comp", "name": "default", "defines": {
+      "WORK_SIZE": 64,
+      "ELEMS_PER_THREAD": 8,
+      "OUTPUT_SIZE": 256,
+      "VISIBILITY_BUFFER_BINDING": 1,
+      "OUTPUT_BUFFER_BINDING": 2,
+      "NODE_DATA_BINDING": 3
+    }},
+    {"source": "lod/hierarchical/debug/frag.frag", "stage": "frag", "name": "default"},
+    {"source": "lod/hierarchical/debug/node_outline.vert", "stage": "vert", "name": "default", "defines": {"NODE_DATA_BINDING": 1}},
+    {"source": "lod/hierarchical/debug/setup.comp", "stage": "comp", "name": "default"},
+    {"source": "lod/hierarchical/traversal_dev.comp", "stage": "comp", "name": "default", "defines": {
+      "MAX_ITERATIONS": 12,
+      "LOCAL_SIZE_BITS": 5,
+      "MAX_REQUEST_QUEUE_SIZE": 50,
+      "HIZ_BINDING": 0,
+      "SCENE_UNIFORM_BINDING": 0,
+      "REQUEST_QUEUE_BINDING": 1,
+      "RENDER_QUEUE_BINDING": 2,
+      "NODE_DATA_BINDING": 3,
+      "NODE_QUEUE_INDEX_BINDING": 4,
+      "NODE_QUEUE_META_BINDING": 5,
+      "NODE_QUEUE_SOURCE_BINDING": 6,
+      "NODE_QUEUE_SINK_BINDING": 7,
+      "RENDER_TRACKER_BINDING": 8
+    }},
+    {"source": "lod/hierarchical/traversal_dev.comp", "stage": "comp", "name": "debug", "defines": {
+      "DEBUG": "",
+      "MAX_ITERATIONS": 12,
+      "LOCAL_SIZE_BITS": 5,
+      "MAX_REQUEST_QUEUE_SIZE": 50,
+      "HIZ_BINDING": 0,
+      "SCENE_UNIFORM_BINDING": 0,
+      "REQUEST_QUEUE_BINDING": 1,
+      "RENDER_QUEUE_BINDING": 2,
+      "NODE_DATA_BINDING": 3,
+      "NODE_QUEUE_INDEX_BINDING": 4,
+      "NODE_QUEUE_META_BINDING": 5,
+      "NODE_QUEUE_SOURCE_BINDING": 6,
+      "NODE_QUEUE_SINK_BINDING": 7,
+      "RENDER_TRACKER_BINDING": 8
+    }},
+    {"source": "lod/hierarchical/traversal_dev.comp", "stage": "comp", "name": "taa", "epilogue": "vec2 getTAA() { return vec2(0.0); }", "defines": {
+      "TAA": "",
+      "MAX_ITERATIONS": 12,
+      "LOCAL_SIZE_BITS": 5,
+      "MAX_REQUEST_QUEUE_SIZE": 50,
+      "HIZ_BINDING": 0,
+      "SCENE_UNIFORM_BINDING": 0,
+      "REQUEST_QUEUE_BINDING": 1,
+      "RENDER_QUEUE_BINDING": 2,
+      "NODE_DATA_BINDING": 3,
+      "NODE_QUEUE_INDEX_BINDING": 4,
+      "NODE_QUEUE_META_BINDING": 5,
+      "NODE_QUEUE_SOURCE_BINDING": 6,
+      "NODE_QUEUE_SINK_BINDING": 7,
+      "RENDER_TRACKER_BINDING": 8
+    }},
+    {"source": "lod/hierarchical/traversal_dev.comp", "stage": "comp", "name": "statistics", "defines": {
+      "HAS_STATISTICS": "",
+      "STATISTICS_BUFFER_BINDING": 9,
+      "MAX_ITERATIONS": 12,
+      "LOCAL_SIZE_BITS": 5,
+      "MAX_REQUEST_QUEUE_SIZE": 50,
+      "HIZ_BINDING": 0,
+      "SCENE_UNIFORM_BINDING": 0,
+      "REQUEST_QUEUE_BINDING": 1,
+      "RENDER_QUEUE_BINDING": 2,
+      "NODE_DATA_BINDING": 3,
+      "NODE_QUEUE_INDEX_BINDING": 4,
+      "NODE_QUEUE_META_BINDING": 5,
+      "NODE_QUEUE_SOURCE_BINDING": 6,
+      "NODE_QUEUE_SINK_BINDING": 7,
+      "RENDER_TRACKER_BINDING": 8
+    }},
+
+    {"source": "post/blit_texture_cutout.frag", "stage": "frag", "name": "default"},
+    {"source": "post/blit_texture_depth_cutout.frag", "stage": "frag", "name": "default"},
+    {"source": "post/blit_texture_depth_cutout.frag", "stage": "frag", "name": "emit_colour", "defines": {"EMIT_COLOUR": ""}},
+    {"source": "post/blit_texture_depth_cutout.frag", "stage": "frag", "name": "fog_fade", "defines": {"EMIT_COLOUR": "", "HAS_FOG": "", "HAS_FADE": ""}},
+    {"source": "post/depth0.frag", "stage": "frag", "name": "default"},
+    {"source": "post/depth_copy.frag", "stage": "frag", "name": "default"},
+    {"source": "post/fullscreen.vert", "stage": "vert", "name": "default"},
+    {"source": "post/fullscreen2.vert", "stage": "vert", "name": "default"},
+    {"source": "post/noop.frag", "stage": "frag", "name": "default"},
+    {"source": "post/setup_stencil_depth.frag", "stage": "frag", "name": "default"},
+    {"source": "post/ssao.comp", "stage": "comp", "name": "default"},
+    {"source": "post/ssao.comp", "stage": "comp", "name": "better", "defines": {"BETTER_SSAO": "", "SSAO_STEPS": 8}},
+
+    {"source": "util/memcpy.comp", "stage": "comp", "name": "default", "defines": {
+      "INPUT_HEADER_BUFFER_BINDING": 0,
+      "INPUT_DATA_BUFFER_BINDING": 1,
+      "OUTPUT_BUFFER_BINDING": 2
+    }},
+    {"source": "util/prefixsum/inital3.comp", "stage": "comp", "name": "default", "defines": {"IO_BUFFER": 0}},
+    {"source": "util/prefixsum/simple.comp", "stage": "comp", "name": "default", "defines": {"IO_BUFFER": 0}},
+    {"source": "util/scatter.comp", "stage": "comp", "name": "default", "defines": {
+      "INPUT_BUFFER_BINDING": 0,
+      "OUTPUT_BUFFER1_BINDING": 1,
+      "OUTPUT_BUFFER2_BINDING": 2
+    }},
+    {"source": "util/set.comp", "stage": "comp", "name": "default", "defines": {
+      "SETTING_BUFFER_BINDING": 0,
+      "ENTRY_BUFFER_BINDING": 1,
+      "TYPE": "uvec4"
+    }}
+  ]
+}

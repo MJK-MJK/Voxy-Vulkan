@@ -5,8 +5,9 @@ import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
-import me.cortex.voxy.client.core.gl.GlBuffer;
-import me.cortex.voxy.client.core.gl.GlTexture;
+import me.cortex.voxy.client.core.gpu.VoxyBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyStaging;
+import me.cortex.voxy.client.core.gpu.VoxyTexture;
 import me.cortex.voxy.client.core.model.bakery.SoftwareModelTextureBakery;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.common.Logger;
@@ -44,7 +45,6 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static me.cortex.voxy.client.core.model.ModelStore.MODEL_SIZE;
-import static org.lwjgl.opengl.ARBDirectStateAccess.nglTextureSubImage2D;
 import static org.lwjgl.opengl.GL11.*;
 
 //Manages the storage and updating of model states, textures and colours
@@ -323,20 +323,29 @@ public class ModelFactory {
         return (this.blockStatesInFlight.size()!=0)||(!this.bakeQueue.isEmpty())||!this.biomeQueue.isEmpty();
     }
 
+    private static void uploadBuffer(VoxyBuffer target, long offset, MemoryBuffer source) {
+        VoxyStaging staging = VoxyStaging.instance();
+        long ptr = staging.upload(target, offset, source.size);
+        source.cpyTo(staging.uploadBaseAddress() + ptr);
+        staging.commit();
+    }
+
+    private static void uploadInt(VoxyBuffer target, long offset, int value) {
+        VoxyStaging staging = VoxyStaging.instance();
+        long ptr = staging.upload(target, offset, 4);
+        MemoryUtil.memPutInt(staging.uploadBaseAddress() + ptr, value);
+        staging.commit();
+    }
+
     public void processUploads() {
         var upload = this.uploadResults.poll();
         if (upload==null) return;
 
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         do {
             upload.upload(this.storage);
             upload.free();
             upload = this.uploadResults.poll();
         } while (upload != null);
-        UploadStream.INSTANCE.commit();
     }
 
     private interface ResultUploader {
@@ -363,10 +372,10 @@ public class ModelFactory {
             this.upload(store.modelBuffer, store.modelColourBuffer, store.textures);
         }
 
-        public void upload(GlBuffer modelBuffer, GlBuffer colourBuffer, GlTexture atlas) {//Uploads and resets for reuse
-            this.model.cpyTo(UploadStream.INSTANCE.upload(modelBuffer, (long) this.modelId * MODEL_SIZE, MODEL_SIZE));
+        public void upload(VoxyBuffer modelBuffer, VoxyBuffer colourBuffer, VoxyTexture atlas) {//Uploads and resets for reuse
+            uploadBuffer(modelBuffer, (long) this.modelId * MODEL_SIZE, this.model);
             if (this.biomeUploadIndex != -1) {
-                this.biomeUpload.cpyTo(UploadStream.INSTANCE.upload(colourBuffer, this.biomeUploadIndex * 4L, this.biomeUpload.size));
+                uploadBuffer(colourBuffer, this.biomeUploadIndex * 4L, this.biomeUpload);
                 this.biomeUploadIndex = -1;
                 this.biomeUpload.free();
                 this.biomeUpload = null;
@@ -376,11 +385,12 @@ public class ModelFactory {
             int Y = ((this.modelId>>8)&0xFF) * MODEL_TEXTURE_SIZE*2;
 
             long cAddr = this.texture.address;
-            int fmt = atlas.getPixelTransferFormat();
-            int dtype = atlas.getPixelDataFormat();
             for (int lvl = 0; lvl < (this.hasMips?LAYERS:1); lvl++) {
-                nglTextureSubImage2D(atlas.id, lvl, X >> lvl, Y >> lvl, (MODEL_TEXTURE_SIZE*3) >> lvl, (MODEL_TEXTURE_SIZE*2) >> lvl, fmt, dtype, cAddr);
-                cAddr += (MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*3*2*4)>>(lvl<<1);
+                int w = (MODEL_TEXTURE_SIZE*3) >> lvl;
+                int h = (MODEL_TEXTURE_SIZE*2) >> lvl;
+                int bytes = w*h*4;
+                atlas.upload(lvl, X >> lvl, Y >> lvl, w, h, MemoryUtil.memByteBuffer(cAddr, bytes));
+                cAddr += bytes;
             }
 
             this.modelId = -1;
@@ -730,14 +740,14 @@ public class ModelFactory {
             this.upload(store.modelBuffer, store.modelColourBuffer);
         }
 
-        public void upload(GlBuffer modelBuffer, GlBuffer modelColourBuffer) {
-            this.biomeColourBuffer.cpyTo(UploadStream.INSTANCE.upload(modelColourBuffer, 0, this.biomeColourBuffer.size));
+        public void upload(VoxyBuffer modelBuffer, VoxyBuffer modelColourBuffer) {
+            uploadBuffer(modelColourBuffer, 0, this.biomeColourBuffer);
 
             //TODO: optimize this to like a compute scatter update or something
             long ptr = this.modelBiomeIndexPairs.address;
             for (long offset = 0; offset < this.modelBiomeIndexPairs.size; offset += 8) {
                 long v = MemoryUtil.memGetLong(ptr);ptr += 8;
-                MemoryUtil.memPutInt(UploadStream.INSTANCE.upload(modelBuffer, (MODEL_SIZE*(v&((1L<<32)-1)))+ 4*6 + 4, 4), (int) (v>>>32));
+                uploadInt(modelBuffer, (MODEL_SIZE*(v&((1L<<32)-1)))+ 4*6 + 4, (int) (v>>>32));
             }
 
             this.biomeColourBuffer.free();
