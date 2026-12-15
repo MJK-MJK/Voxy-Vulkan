@@ -5,3 +5,8 @@
 /run/
 /out/
 /logs/
+
+# Local analysis artifacts and exported test builds
+/.analysis/
+/.workbuddy/
+/voxy-*-test.jar

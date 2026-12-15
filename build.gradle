@@ -15,12 +15,17 @@ base {
     archivesName = project.archives_base_name
 }
 
+// Local mirrors are used when present (the Modrinth API is not reachable from this machine).
+// On other machines the original remote repositories are used unchanged.
+def localMavenRepo = file(".analysis/mavenrepo")
+def localGithubRepo = file(".analysis/localgithub")
+
 repositories {
     exclusiveContent {
         forRepository {
             maven {
                 name = "Modrinth"
-                url = "https://api.modrinth.com/maven"
+                url = localMavenRepo.exists() ? localMavenRepo.toURI().toString() : "https://api.modrinth.com/maven"
             }
         }
         filter {
@@ -49,7 +54,7 @@ repositories {
         forRepository {
             ivy {
                 name = "github"
-                url = "https://github.com/"
+                url = localGithubRepo.exists() ? localGithubRepo.toURI().toString() : "https://github.com/"
                 patternLayout {
                     artifact '/[organisation]/[module]/releases/download/[revision]/[module]-[revision]-[classifier].[ext]'
                 }
