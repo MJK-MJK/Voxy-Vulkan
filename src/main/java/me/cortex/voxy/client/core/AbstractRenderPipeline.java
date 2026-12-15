@@ -3,7 +3,9 @@ package me.cortex.voxy.client.core;
 import me.cortex.voxy.client.RenderStatistics;
 import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.VoxyClient;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.GlFramebuffer;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
@@ -53,26 +55,31 @@ import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 
 public abstract class AbstractRenderPipeline extends TrackedObject {
     public final RenderProperties properties;
-    private final BooleanSupplier frexStillHasWork;
+    protected final BooleanSupplier frexStillHasWork;
 
-    private final AsyncNodeManager nodeManager;
-    private final NodeCleaner nodeCleaner;
-    private final HierarchicalOcclusionTraverser traversal;
+    protected final AsyncNodeManager nodeManager;
+    protected final NodeCleaner nodeCleaner;
+    protected final HierarchicalOcclusionTraverser traversal;
 
     protected AbstractSectionRenderer<?,?> sectionRenderer;
 
     private final FullscreenBlit depthStencilSetup;
 
-    public final DepthFramebuffer fb = new DepthFramebuffer(GL_DEPTH24_STENCIL8);
+    public final DepthFramebuffer fb;
 
-    private final GlFramebuffer scratchFramebuffer = new GlFramebuffer();
+    private final GlFramebuffer scratchFramebuffer;
 
     protected final boolean deferTranslucency;
 
-    private static final int DEPTH_SAMPLER = glGenSamplers();
+    private static final int DEPTH_SAMPLER;
     static {
-        glSamplerParameteri(DEPTH_SAMPLER, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glSamplerParameteri(DEPTH_SAMPLER, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        if (VoxyBackend.isVulkan()) {
+            DEPTH_SAMPLER = 0;
+        } else {
+            DEPTH_SAMPLER = glGenSamplers();
+            glSamplerParameteri(DEPTH_SAMPLER, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glSamplerParameteri(DEPTH_SAMPLER, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        }
     }
 
     protected AbstractRenderPipeline(RenderProperties properties, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier, boolean deferTranslucency) {
@@ -83,7 +90,17 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         this.traversal = traversal;
         this.deferTranslucency = deferTranslucency;
 
-        this.depthStencilSetup = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/setup_stencil_depth.frag");
+        if (VoxyBackend.isVulkan()) {
+            // The Vulkan path renders directly into the active RenderPearl pass;
+            // none of the GL framebuffer/blit resources are valid there.
+            this.depthStencilSetup = null;
+            this.fb = null;
+            this.scratchFramebuffer = null;
+        } else {
+            this.depthStencilSetup = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/setup_stencil_depth.frag");
+            this.fb = new DepthFramebuffer(GL_DEPTH24_STENCIL8);
+            this.scratchFramebuffer = new GlFramebuffer();
+        }
     }
 
     //Allows pipelines to configure model baking system
@@ -144,6 +161,17 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
+    /**
+     * Vulkan renders directly into the RenderPearl pass Sodium/Iris already
+     * opened, so there is no GL framebuffer/blit chain to run here.
+     */
+    public void runPipelineVulkan(Viewport<?> viewport,
+                                  com.mojang.renderpearl.api.commands.RenderPass pass,
+                                  com.mojang.blaze3d.pipeline.RenderTarget target) {
+        throw new UnsupportedOperationException(getClass().getSimpleName()
+            + " does not support the Vulkan render path");
+    }
+
     protected void initDepthStencil(Viewport<?> viewport, int sourceDepthTexture, int targetFb, int srcWidth, int srcHeight, int width, int height) {
         glClearNamedFramebufferfi(targetFb, GL_DEPTH_STENCIL, 0, this.properties.clearDepth(), 1);
         // using blit to copy depth from mismatched depth formats is not portable so instead a full screen pass is performed for a depth copy
@@ -202,24 +230,27 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         //Compute the mip chain
         viewport.hiZBuffer.buildMipChain(depthBuffer, viewport.width, viewport.height);
 
+        this.runDynamicWork(viewport);
+
+        glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT);
+    }
+
+    /** Backend-independent traversal/update work shared by the GL and Vulkan paths. */
+    protected void runDynamicWork(Viewport<?> viewport) {
         do {
             TimingStatistics.main.stop();
             TimingStatistics.dynamic.start();
 
             TimingStatistics.D.start();
-            //Tick download stream
             me.cortex.voxy.client.core.gpu.VoxyStaging.instance().downloadTick();
             TimingStatistics.D.stop();
 
             this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
-            //glFlush();
 
-            this.nodeCleaner.tick(this.traversal.getNodeBuffer());//Probably do this here??
+            this.nodeCleaner.tick(this.traversal.getNodeBuffer());
 
             TimingStatistics.dynamic.stop();
             TimingStatistics.main.start();
-
-            glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT);
 
             TimingStatistics.F.start();
             this.traversal.doTraversal(viewport);
@@ -229,10 +260,10 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
     @Override
     protected void free0() {
-        this.scratchFramebuffer.free();
-        this.fb.free();
+        if (this.scratchFramebuffer != null) this.scratchFramebuffer.free();
+        if (this.fb != null) this.fb.free();
         this.sectionRenderer.free();
-        this.depthStencilSetup.delete();
+        if (this.depthStencilSetup != null) this.depthStencilSetup.delete();
         super.free0();
     }
 

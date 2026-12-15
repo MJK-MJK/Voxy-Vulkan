@@ -58,7 +58,11 @@ public class VoxyClient implements ClientModInitializer {
 
         if (systemSupported) {
 
-            SharedIndexBuffer.INSTANCE.id();
+            if (VoxyBackend.isVulkan()) {
+                SharedIndexBuffer.INSTANCE.buffer();
+            } else {
+                SharedIndexBuffer.INSTANCE.id();
+            }
 
             VoxyCommon.setInstanceFactory(VoxyClientInstance::new);
 

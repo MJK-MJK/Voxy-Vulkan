@@ -117,43 +117,46 @@ public class HierarchicalOcclusionTraverser {
             scr += "\n\n\n" + taa;
             this.pipeline = pipeline;
         }
-        AutoBindingShader traversalShader = Shader.makeAuto(PRINTF_processor)
-            .apply(pipeline.properties::apply)
-            .defineIf("DEBUG", HIERARCHICAL_SHADER_DEBUG)
-            .define("MAX_ITERATIONS", MAX_ITERATIONS)
-            .define("LOCAL_SIZE_BITS", LOCAL_WORK_SIZE_BITS)
-            .define("MAX_REQUEST_QUEUE_SIZE", MAX_REQUEST_QUEUE_SIZE)
+        AutoBindingShader traversalShader = null;
+        if (VoxyBackend.isOpenGL()) {
+            traversalShader = Shader.makeAuto(PRINTF_processor)
+                .apply(pipeline.properties::apply)
+                .defineIf("DEBUG", HIERARCHICAL_SHADER_DEBUG)
+                .define("MAX_ITERATIONS", MAX_ITERATIONS)
+                .define("LOCAL_SIZE_BITS", LOCAL_WORK_SIZE_BITS)
+                .define("MAX_REQUEST_QUEUE_SIZE", MAX_REQUEST_QUEUE_SIZE)
 
-            .define("HIZ_BINDING", 0)
+                .define("HIZ_BINDING", 0)
 
-            .define("SCENE_UNIFORM_BINDING", SCENE_UNIFORM_BINDING)
-            .define("REQUEST_QUEUE_BINDING", REQUEST_QUEUE_BINDING)
-            .define("RENDER_QUEUE_BINDING", RENDER_QUEUE_BINDING)
-            .define("NODE_DATA_BINDING", NODE_DATA_BINDING)
+                .define("SCENE_UNIFORM_BINDING", SCENE_UNIFORM_BINDING)
+                .define("REQUEST_QUEUE_BINDING", REQUEST_QUEUE_BINDING)
+                .define("RENDER_QUEUE_BINDING", RENDER_QUEUE_BINDING)
+                .define("NODE_DATA_BINDING", NODE_DATA_BINDING)
 
-            .define("NODE_QUEUE_INDEX_BINDING", NODE_QUEUE_INDEX_BINDING)
-            .define("NODE_QUEUE_META_BINDING", NODE_QUEUE_META_BINDING)
-            .define("NODE_QUEUE_SOURCE_BINDING", NODE_QUEUE_SOURCE_BINDING)
-            .define("NODE_QUEUE_SINK_BINDING", NODE_QUEUE_SINK_BINDING)
+                .define("NODE_QUEUE_INDEX_BINDING", NODE_QUEUE_INDEX_BINDING)
+                .define("NODE_QUEUE_META_BINDING", NODE_QUEUE_META_BINDING)
+                .define("NODE_QUEUE_SOURCE_BINDING", NODE_QUEUE_SOURCE_BINDING)
+                .define("NODE_QUEUE_SINK_BINDING", NODE_QUEUE_SINK_BINDING)
 
-            .define("RENDER_TRACKER_BINDING", RENDER_TRACKER_BINDING)
+                .define("RENDER_TRACKER_BINDING", RENDER_TRACKER_BINDING)
 
-            .defineIf("HAS_STATISTICS", RenderStatistics.enabled)
-            .defineIf("STATISTICS_BUFFER_BINDING", RenderStatistics.enabled, STATISTICS_BUFFER_BINDING)
+                .defineIf("HAS_STATISTICS", RenderStatistics.enabled)
+                .defineIf("STATISTICS_BUFFER_BINDING", RenderStatistics.enabled, STATISTICS_BUFFER_BINDING)
 
-            .defineIf("TAA", taa != null)
+                .defineIf("TAA", taa != null)
 
-            .addSource(ShaderType.COMPUTE, scr)
-            .compile();
+                .addSource(ShaderType.COMPUTE, scr)
+                .compile();
 
-        // Keep the original static bindings alive on the GL AutoBindingShader.
-        traversalShader
-                .ubo("SCENE_UNIFORM_BINDING", this.uniformBuffer.glBuffer())
-                .ssbo("REQUEST_QUEUE_BINDING", this.requestBuffer.glBuffer())
-                .ssbo("NODE_DATA_BINDING", this.nodeBuffer.glBuffer())
-                .ssbo("NODE_QUEUE_META_BINDING", this.queueMetaBuffer.glBuffer())
-                .ssbo("RENDER_TRACKER_BINDING", this.nodeCleaner.visibilityBuffer.glBuffer())
-                .ssboIf("STATISTICS_BUFFER_BINDING", this.statisticsBuffer.glBuffer());
+            // Keep the original static bindings alive on the GL AutoBindingShader.
+            traversalShader
+                    .ubo("SCENE_UNIFORM_BINDING", this.uniformBuffer.glBuffer())
+                    .ssbo("REQUEST_QUEUE_BINDING", this.requestBuffer.glBuffer())
+                    .ssbo("NODE_DATA_BINDING", this.nodeBuffer.glBuffer())
+                    .ssbo("NODE_QUEUE_META_BINDING", this.queueMetaBuffer.glBuffer())
+                    .ssbo("RENDER_TRACKER_BINDING", this.nodeCleaner.visibilityBuffer.glBuffer())
+                    .ssboIf("STATISTICS_BUFFER_BINDING", this.statisticsBuffer.glBuffer());
+        }
 
         // Select the precompiled SPIR-V variant matching the runtime defines.
         String variant = "default";

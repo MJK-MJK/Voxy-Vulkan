@@ -11,6 +11,14 @@ import me.cortex.voxy.client.core.VoxyBackend;
  * mapped RenderPearl buffer plus command-encoder copies.</p>
  */
 public interface VoxyStaging {
+    int BASE_ALLOCATION_ALIGNMENT = Math.max(VoxyBackend.isVulkan() ? 256
+        : me.cortex.voxy.client.core.gl.Capabilities.INSTANCE.ssboBindingAlignment, 16);
+
+    static int alignUpAlloc(int value) {
+        return ((value + BASE_ALLOCATION_ALIGNMENT - 1) / BASE_ALLOCATION_ALIGNMENT)
+            * BASE_ALLOCATION_ALIGNMENT;
+    }
+
     /** Reserves {@code size} bytes in the upload staging buffer; returns the relative offset. */
     long rawUploadAddress(int size);
 

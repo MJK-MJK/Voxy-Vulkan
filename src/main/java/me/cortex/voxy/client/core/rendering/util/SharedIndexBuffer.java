@@ -23,8 +23,8 @@ public class SharedIndexBuffer {
 
         VoxyStaging staging = VoxyStaging.instance();
         long ptr = staging.upload(this.indexBuffer, 0, this.indexBuffer.size());
-        quadIndexBuff.cpyTo(staging.uploadBaseAddress() + ptr);
-        cubeBuff.cpyTo(staging.uploadBaseAddress() + (1<<16)*2*6 + ptr);
+        quadIndexBuff.cpyTo(ptr);
+        cubeBuff.cpyTo(ptr + (1<<16)*2*6);
 
         quadIndexBuff.free();
         cubeBuff.free();
@@ -38,8 +38,8 @@ public class SharedIndexBuffer {
 
         VoxyStaging staging = VoxyStaging.instance();
         long ptr = staging.upload(this.indexBuffer, 0, this.indexBuffer.size());
-        quadIndexBuff.cpyTo(staging.uploadBaseAddress() + ptr);
-        cubeBuff.cpyTo(staging.uploadBaseAddress() + (1<<8)*6 + ptr);
+        quadIndexBuff.cpyTo(ptr);
+        cubeBuff.cpyTo(ptr + (1<<8)*6);
 
         quadIndexBuff.free();
         cubeBuff.free();
@@ -51,7 +51,7 @@ public class SharedIndexBuffer {
 
         VoxyStaging staging = VoxyStaging.instance();
         long ptr = staging.upload(this.indexBuffer, 0, this.indexBuffer.size());
-        cubeBuff.cpyTo(staging.uploadBaseAddress() + ptr);
+        cubeBuff.cpyTo(ptr);
         VoxyStaging.instance().commit();
         cubeBuff.free();
     }

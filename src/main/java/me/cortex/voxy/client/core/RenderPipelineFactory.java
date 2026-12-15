@@ -12,6 +12,12 @@ import java.util.function.BooleanSupplier;
 
 public class RenderPipelineFactory {
     public static AbstractRenderPipeline createPipeline(RenderProperties properties, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier) {
+        // Vulkan renders into RenderPearl's active pass; the GL/Iris pipelines
+        // below depend on global framebuffer state that does not exist there.
+        if (VoxyBackend.isVulkan()) {
+            return new VulkanRenderPipeline(properties, nodeManager, nodeCleaner, traversal, frexSupplier);
+        }
+
         //Note this is where will choose/create e.g. IrisRenderPipeline or normal pipeline
         AbstractRenderPipeline pipeline = null;
         if (IrisUtil.IRIS_INSTALLED && IrisUtil.SHADER_SUPPORT) {

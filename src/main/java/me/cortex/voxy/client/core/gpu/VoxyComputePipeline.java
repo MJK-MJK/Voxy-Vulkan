@@ -51,6 +51,23 @@ public interface VoxyComputePipeline extends AutoCloseable {
 
     void dispatchIndirect(VoxyBuffer buffer, long offset);
 
+    /**
+     * Records the dispatch into an already-open Vulkan command buffer instead
+     * of submitting it immediately. This keeps dependent compute/graphics work
+     * in a single, correctly ordered render pass.
+     */
+    default void record(org.lwjgl.vulkan.VkCommandBuffer commandBuffer) {
+        throw new UnsupportedOperationException("This compute pipeline cannot record into a Vulkan command buffer");
+    }
+
+    default void record(org.lwjgl.vulkan.VkCommandBuffer commandBuffer, int groupX, int groupY, int groupZ) {
+        throw new UnsupportedOperationException("This compute pipeline cannot record into a Vulkan command buffer");
+    }
+
+    default void recordIndirect(org.lwjgl.vulkan.VkCommandBuffer commandBuffer, VoxyBuffer buffer, long offset) {
+        throw new UnsupportedOperationException("This compute pipeline cannot record into a Vulkan command buffer");
+    }
+
     @Override
     void close();
 }

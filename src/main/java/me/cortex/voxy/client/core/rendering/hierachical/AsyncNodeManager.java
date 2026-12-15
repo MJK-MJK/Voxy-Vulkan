@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.ints.IntConsumer;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.TimingStatistics;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
@@ -23,7 +24,6 @@ import me.cortex.voxy.client.core.rendering.building.RenderGenerationService;
 import me.cortex.voxy.client.core.rendering.section.geometry.BasicAsyncGeometryManager;
 import me.cortex.voxy.client.core.rendering.section.geometry.BasicSectionGeometryData;
 import me.cortex.voxy.client.core.rendering.section.geometry.IGeometryData;
-import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.AllocationArena;
 import me.cortex.voxy.common.util.MemoryBuffer;
@@ -185,14 +185,14 @@ public class AsyncNodeManager {
         return resultSet;
     }
 
-    private final Shader scatterWriteShader = Shader.make()
+    private final Shader scatterWriteShader = VoxyBackend.isVulkan() ? null : Shader.make()
             .define("INPUT_BUFFER_BINDING", 0)
             .define("OUTPUT_BUFFER1_BINDING", 1)
             .define("OUTPUT_BUFFER2_BINDING", 2)
             .add(ShaderType.COMPUTE, "voxy:util/scatter.comp")
             .compile();
 
-    private final Shader multiMemcpyShader = Shader.make()
+    private final Shader multiMemcpyShader = VoxyBackend.isVulkan() ? null : Shader.make()
             .define("INPUT_HEADER_BUFFER_BINDING", 0)
             .define("INPUT_DATA_BUFFER_BINDING", 1)
             .define("OUTPUT_BUFFER_BINDING", 2)
@@ -565,9 +565,9 @@ public class AsyncNodeManager {
                 TimingStatistics.A.start();
 
                 int copies = upload.dataUploadPoints.size();
-                int upCopies = UploadStream.alignUpAlloc(copies*16);
+                int upCopies = VoxyStaging.alignUpAlloc(copies*16);
                 int scratchSize = (int) upload.arena.getSize() * 8;
-                int upScratchSize = UploadStream.alignUpAlloc(scratchSize);
+                int upScratchSize = VoxyStaging.alignUpAlloc(scratchSize);
                 VoxyStaging staging = VoxyStaging.instance();
                 long ptr = staging.rawUploadAddress(upScratchSize + upCopies);
                 UnsafeUtil.memcpy(upload.scratchHeaderBuffer.address, staging.uploadBaseAddress() + ptr, copies * 16L);
@@ -606,7 +606,7 @@ public class AsyncNodeManager {
 
             VoxyBuffer stagingBuffer = staging.uploadBuffer();
             this.scatterWrite.bind();
-            this.scatterWrite.bindBufferRange(0, stagingBuffer, ptr, UploadStream.alignUpAlloc(streamSize));
+            this.scatterWrite.bindBufferRange(0, stagingBuffer, ptr, VoxyStaging.alignUpAlloc(streamSize));
             this.scatterWrite.bindBuffer(1, nodeBuffer);
             this.scatterWrite.bindBuffer(2, ((BasicSectionGeometryData) this.geometryData).getMetadataBuffer());
             this.scatterWrite.uniform1ui(0, count);

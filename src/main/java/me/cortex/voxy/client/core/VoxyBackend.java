@@ -7,9 +7,9 @@ import java.util.Locale;
 /**
  * Tracks the RenderPearl backend selected by Minecraft.
  *
- * <p>Voxy's renderer is still implemented on top of OpenGL. Detecting the
- * backend centrally lets startup code keep the OpenGL path unchanged while
- * avoiding illegal OpenGL calls when Minecraft runs on Vulkan.</p>
+ * <p>The OpenGL path is unchanged; Vulkan uses native RenderPearl resources
+ * and Voxy's own raw LoD graphics pass. Detecting the backend centrally keeps
+ * the two paths isolated.</p>
  */
 public final class VoxyBackend {
     public enum Kind {
@@ -66,11 +66,10 @@ public final class VoxyBackend {
     /**
      * Whether the current backend can run Voxy's renderer.
      *
-     * <p>The Vulkan compute/resource path is ready, but its offscreen LoD draw
-     * path still needs a raw RenderPearl graphics pass with SSBO + draw-indirect
-     * count support. Keep Voxy disabled there until that pass is complete.</p>
+     * <p>Both OpenGL and Vulkan now have a complete LoD path. Unknown backends
+     * remain disabled until their resources and command encoding are known.</p>
      */
     public static boolean supportsVoxyRendering() {
-        return current == Kind.OPENGL;
+        return current == Kind.OPENGL || current == Kind.VULKAN;
     }
 }

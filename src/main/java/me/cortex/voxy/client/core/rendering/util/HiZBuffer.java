@@ -18,6 +18,7 @@ import me.cortex.voxy.client.core.gpu.VoxyGpu;
 import me.cortex.voxy.client.core.gpu.VoxySampler;
 import me.cortex.voxy.client.core.gpu.VoxyTexture;
 import me.cortex.voxy.client.core.gpu.VoxyTextureView;
+import me.cortex.voxy.client.core.gpu.VoxyVk;
 import me.cortex.voxy.client.core.rendering.post.VulkanFullscreenBlit;
 import net.minecraft.resources.Identifier;
 import org.lwjgl.opengl.GL11;
@@ -33,11 +34,12 @@ import static org.lwjgl.opengl.GL33C.glSamplerParameteri;
 import static org.lwjgl.opengl.GL42C.GL_FRAMEBUFFER_BARRIER_BIT;
 import static org.lwjgl.opengl.GL42C.glMemoryBarrier;
 import static org.lwjgl.opengl.GL45C.glTextureBarrier;
+import static org.lwjgl.vulkan.VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 public class HiZBuffer {
     private final Shader hiz;
-    private final GlFramebuffer fb = new GlFramebuffer().name("HiZ");
-    private final int sampler = glGenSamplers();
+    private final GlFramebuffer fb;
+    private final int sampler;
     private final int type;
     private GlTexture texture;
     private int levels;
@@ -57,9 +59,13 @@ public class HiZBuffer {
         this.type = type;
         if (VoxyBackend.isVulkan()) {
             this.hiz = null;
+            this.fb = null;
+            this.sampler = 0;
             this.properties = properties;
             return;
         }
+        this.fb = new GlFramebuffer().name("HiZ");
+        this.sampler = glGenSamplers();
         glNamedFramebufferDrawBuffer(this.fb.id, GL_NONE);
         this.hiz = Shader.make()
                 .apply(properties::apply)
@@ -187,6 +193,7 @@ public class HiZBuffer {
             if (level != 0) previous.close();
             target.close();
         }
+        VoxyVk.setLayout(VoxyVk.image(this.vkView), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
     public VoxyTextureView getHizTextureView() {

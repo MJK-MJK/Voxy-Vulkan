@@ -1,15 +1,27 @@
 package me.cortex.voxy.client.core.rendering.section.backend.mdic;
 
-
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import me.cortex.voxy.client.RenderStatistics;
 import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.Capabilities;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.GlVertexArray;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderLoader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
+import me.cortex.voxy.client.core.gpu.VoxyBuffer;
+import me.cortex.voxy.client.core.gpu.VoxyCompute;
+import me.cortex.voxy.client.core.gpu.VoxyComputePipeline;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxySampler;
+import me.cortex.voxy.client.core.gpu.VoxyTexture;
+import me.cortex.voxy.client.core.gpu.VoxyTextureView;
+import me.cortex.voxy.client.core.gpu.VoxyVk;
+import me.cortex.voxy.client.core.gpu.VulkanLoDPipelines;
 import me.cortex.voxy.client.core.model.ModelStore;
 import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRenderer;
 import me.cortex.voxy.client.core.rendering.section.geometry.BasicSectionGeometryData;
@@ -23,9 +35,15 @@ import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.client.Minecraft;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkCommandBuffer;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.List;
 
+import static me.cortex.voxy.client.core.gpu.VoxyComputePipeline.DescriptorType.STORAGE_BUFFER;
+import static me.cortex.voxy.client.core.gpu.VoxyComputePipeline.DescriptorType.UNIFORM_BUFFER;
 import static org.lwjgl.opengl.ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB;
 import static org.lwjgl.opengl.ARBIndirectParameters.glMultiDrawElementsIndirectCountARB;
 import static org.lwjgl.opengl.GL11.*;
@@ -40,6 +58,10 @@ import static org.lwjgl.opengl.GL42.glMemoryBarrier;
 import static org.lwjgl.opengl.GL43.*;
 import static org.lwjgl.opengl.GL45.glBindTextureUnit;
 import static org.lwjgl.opengl.NVRepresentativeFragmentTest.GL_REPRESENTATIVE_FRAGMENT_TEST_NV;
+import static org.lwjgl.vulkan.VK12.VK_IMAGE_ASPECT_COLOR_BIT;
+import static org.lwjgl.vulkan.VK12.VK_IMAGE_ASPECT_DEPTH_BIT;
+import static org.lwjgl.vulkan.VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+import static org.lwjgl.vulkan.VK12.VK_IMAGE_LAYOUT_UNDEFINED;
 
 //Uses MDIC to render the sections
 public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, BasicSectionGeometryData> {
@@ -53,56 +75,54 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private static final int TRANSLUCENT_OFFSET = OPAQUE_DRAW_COUNT;//in draw calls
     private static final int TEMPORAL_OFFSET = TRANSLUCENT_OFFSET+TRANSLUCENT_DRAW_COUNT;//in draw calls
     private static final int STATISTICS_BUFFER_BINDING = 8;
+
     private final Shader terrainShader;
     private final Shader translucentTerrainShader;
-
-    private final Shader commandGenShader = Shader.make()
-            .define("TRANSLUCENT_WRITE_BASE", 1024)
-            .define("TEMPORAL_OFFSET", TEMPORAL_OFFSET)
-            .define("MAX_QUADS_PER_DRAW", MAX_QUADS_PER_DRAW)
-
-            .define("TRANSLUCENT_DISTANCE_BUFFER_BINDING", 7)
-
-            .defineIf("HAS_STATISTICS", RenderStatistics.enabled)
-            .defineIf("STATISTICS_BUFFER_BINDING", RenderStatistics.enabled, STATISTICS_BUFFER_BINDING)
-
-            .add(ShaderType.COMPUTE, "voxy:lod/gl46/cmdgen.comp")
-            .compile();
-
-    private final Shader prepShader = Shader.make()
-            .add(ShaderType.COMPUTE, "voxy:lod/gl46/prep.comp")
-            .compile();
-
+    private final Shader commandGenShader;
+    private final Shader prepShader;
     private final Shader cullShader;
+    private final Shader prefixSumShader;
+    private final Shader translucentGenShader;
+    private final GlBuffer uniform;
+    private final GlBuffer distanceCountBuffer;
+    private final GlBuffer statisticsBuffer;
 
-    private final Shader prefixSumShader = Shader.make()
-            //Use subgroup prefix sum if possible otherwise use dodgy... slow prefix sum
-            .add(ShaderType.COMPUTE, Capabilities.INSTANCE.subgroup?"voxy:util/prefixsum/inital3.comp":"voxy:util/prefixsum/simple.comp")
-            .define("IO_BUFFER", 0)
-            .compile();
-
-    private final Shader translucentGenShader = Shader.make()
-            .add(ShaderType.COMPUTE, "voxy:lod/gl46/buildtranslucents.comp")
-            .define("TRANSLUCENT_WRITE_BASE", 1024)//The size of the prefix sum array
-            .define("TRANSLUCENT_DISTANCE_BUFFER_BINDING", 5)
-            .define("TRANSLUCENT_OFFSET", TRANSLUCENT_OFFSET)
-            .define("MAX_QUADS_PER_DRAW", MAX_QUADS_PER_DRAW)
-
-            .compile();
-
-    private final GlBuffer uniform = new GlBuffer(1024).zero();//TODO move to viewport?
-
-    //TODO: needs to be in the viewport, since it contains the compute indirect call/values
-    private final GlBuffer distanceCountBuffer = new GlBuffer(1024*4+TRANSLUCENT_DRAW_COUNT*4).zero();//TODO move to viewport?
-
-    //Statistics
-    private final GlBuffer statisticsBuffer = new GlBuffer(1024).zero();
+    private VoxyBuffer vkUniform;
+    private VoxyBuffer vkDistanceCountBuffer;
+    private VoxyBuffer vkStatisticsBuffer;
+    private VoxyComputePipeline vkPrep;
+    private VoxyComputePipeline vkCommandGen;
+    private VoxyComputePipeline vkPrefixSum;
+    private VoxyComputePipeline vkTranslucentGen;
+    private VulkanLoDPipelines vkGraphics;
+    private List<GpuFormat> vkColorFormats;
+    private GpuFormat vkDepthFormat;
+    private VoxySampler vkDepthSampler;
+    private VoxyTexture vkLightmapTexture;
+    private VoxyTextureView vkLightmapView;
+    private VoxySampler vkLightmapSampler;
+    private VoxyTextureView vkAtlasView;
+    private ByteBuffer vkUniformData;
 
     private final AbstractRenderPipeline pipeline;
     public MDICSectionRenderer(AbstractRenderPipeline pipeline, ModelStore modelStore, BasicSectionGeometryData geometryData) {
         super(pipeline.properties, modelStore, geometryData);
         this.pipeline = pipeline;
-        //The pipeline can be used to transform the renderer in abstract ways
+
+        if (VoxyBackend.isVulkan()) {
+            this.terrainShader = null;
+            this.translucentTerrainShader = null;
+            this.commandGenShader = null;
+            this.prepShader = null;
+            this.cullShader = null;
+            this.prefixSumShader = null;
+            this.translucentGenShader = null;
+            this.uniform = null;
+            this.distanceCountBuffer = null;
+            this.statisticsBuffer = null;
+            initVulkanResources();
+            return;
+        }
 
         String vertex = ShaderLoader.parse("voxy:lod/gl46/quads3.vert");
         String taa = pipeline.taaFunction("taaShift");
@@ -150,6 +170,88 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                     .add(ShaderType.FRAGMENT, "voxy:lod/gl46/cull/raster.frag")
                     .compile();
         }
+
+        this.prepShader = Shader.make()
+            .add(ShaderType.COMPUTE, "voxy:lod/gl46/prep.comp")
+            .compile();
+
+        this.commandGenShader = Shader.make()
+            .define("TRANSLUCENT_WRITE_BASE", 1024)
+            .define("TEMPORAL_OFFSET", TEMPORAL_OFFSET)
+            .define("MAX_QUADS_PER_DRAW", MAX_QUADS_PER_DRAW)
+
+            .define("TRANSLUCENT_DISTANCE_BUFFER_BINDING", 7)
+
+            .defineIf("HAS_STATISTICS", RenderStatistics.enabled)
+            .defineIf("STATISTICS_BUFFER_BINDING", RenderStatistics.enabled, STATISTICS_BUFFER_BINDING)
+
+            .add(ShaderType.COMPUTE, "voxy:lod/gl46/cmdgen.comp")
+            .compile();
+
+        this.prefixSumShader = Shader.make()
+            //Use subgroup prefix sum if possible otherwise use dodgy... slow prefix sum
+            .add(ShaderType.COMPUTE, Capabilities.INSTANCE.subgroup?"voxy:util/prefixsum/inital3.comp":"voxy:util/prefixsum/simple.comp")
+            .define("IO_BUFFER", 0)
+            .compile();
+
+        this.translucentGenShader = Shader.make()
+            .add(ShaderType.COMPUTE, "voxy:lod/gl46/buildtranslucents.comp")
+            .define("TRANSLUCENT_WRITE_BASE", 1024)//The size of the prefix sum array
+            .define("TRANSLUCENT_DISTANCE_BUFFER_BINDING", 5)
+            .define("TRANSLUCENT_OFFSET", TRANSLUCENT_OFFSET)
+            .define("MAX_QUADS_PER_DRAW", MAX_QUADS_PER_DRAW)
+
+            .compile();
+
+        this.uniform = new GlBuffer(1024).zero();
+        this.distanceCountBuffer = new GlBuffer(1024*4+TRANSLUCENT_DRAW_COUNT*4).zero();
+        this.statisticsBuffer = new GlBuffer(1024).zero();
+    }
+
+    private static VoxyComputePipeline.Binding ubo(int binding) {
+        return new VoxyComputePipeline.Binding(binding, UNIFORM_BUFFER);
+    }
+
+    private static VoxyComputePipeline.Binding ssbo(int binding) {
+        return new VoxyComputePipeline.Binding(binding, STORAGE_BUFFER);
+    }
+
+    private void initVulkanResources() {
+        this.vkUniform = VoxyGpu.createBuffer(1024, "Voxy MDIC uniforms");
+        this.vkUniform.zero();
+        this.vkDistanceCountBuffer = VoxyGpu.createBuffer(1024*4L+TRANSLUCENT_DRAW_COUNT*4, "Voxy MDIC distances");
+        this.vkDistanceCountBuffer.zero();
+        this.vkStatisticsBuffer = VoxyGpu.createBuffer(1024, "Voxy MDIC statistics");
+        this.vkStatisticsBuffer.zero();
+
+        var prepBindings = List.of(ubo(0), ssbo(1), ssbo(2));
+        this.vkPrep = VoxyCompute.create("Voxy prep", "voxy:lod/gl46/prep.comp", "default", null, prepBindings);
+
+        var cmdBindings = new ArrayList<VoxyComputePipeline.Binding>();
+        cmdBindings.add(ubo(0));
+        for (int i = 1; i <= 7; i++) cmdBindings.add(ssbo(i));
+        if (RenderStatistics.enabled) cmdBindings.add(ssbo(STATISTICS_BUFFER_BINDING));
+        this.vkCommandGen = VoxyCompute.create("Voxy command generation", "voxy:lod/gl46/cmdgen.comp",
+            RenderStatistics.enabled ? "statistics" : "default", null, cmdBindings);
+
+        this.vkPrefixSum = VoxyCompute.create("Voxy prefix sum", "voxy:util/prefixsum/inital3.comp",
+            "default", null, List.of(ssbo(0)));
+
+        this.vkTranslucentGen = VoxyCompute.create("Voxy translucency generation",
+            "voxy:lod/gl46/buildtranslucents.comp", "default", null,
+            List.of(ubo(0), ssbo(1), ssbo(2), ssbo(3), ssbo(4), ssbo(5)));
+
+        this.vkUniformData = MemoryUtil.memAlloc(1024).order(ByteOrder.nativeOrder());
+        this.vkDepthSampler = VoxyGpu.createSampler(false, false, 1);
+
+        this.vkLightmapTexture = VoxyGpu.createTexture(org.lwjgl.opengl.GL11.GL_RGBA8, 1, 16, 16, "Voxy lightmap sampler");
+        ByteBuffer lightmap = ByteBuffer.allocateDirect(16*16*4);
+        while (lightmap.hasRemaining()) lightmap.put((byte) 0xFF);
+        lightmap.flip();
+        this.vkLightmapTexture.upload(0, lightmap);
+        this.vkLightmapView = this.vkLightmapTexture.createView();
+        this.vkLightmapSampler = VoxyGpu.createSampler(true, false, 1);
+        this.vkAtlasView = this.modelStore.textures.createView();
     }
 
     private void uploadUniformBuffer(MDICViewport viewport) {
@@ -171,6 +273,26 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         UploadStream.INSTANCE.commit();
     }
 
+    private void uploadUniformBufferVulkan(MDICViewport viewport) {
+        long base = MemoryUtil.memAddress(this.vkUniformData);
+        MemoryUtil.memSet(base, 0, 1024);
+
+        var mat = new Matrix4f(viewport.MVP);
+        mat.translate(-viewport.innerTranslation.x, -viewport.innerTranslation.y, -viewport.innerTranslation.z);
+        mat.getToAddress(base);
+
+        viewport.section.getToAddress(base + 4*4*4);
+
+        if (viewport.frameId < 0) {
+            Logger.error("Frame ID negative, this will cause things to break, wrapping around");
+            viewport.frameId &= 0x7fffffff;
+        }
+        MemoryUtil.memPutInt(base + 4*4*4 + 4*3, viewport.frameId & 0x7fffffff);
+        viewport.innerTranslation.getToAddress(base + 4*4*4 + 4*3 + 4);
+
+        this.vkUniformData.clear().limit(1024);
+        this.vkUniform.upload(this.vkUniformData, 0);
+    }
 
     private void bindRenderingBuffers(MDICViewport viewport) {
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
@@ -222,6 +344,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     @Override
     public void renderOpaque(MDICViewport viewport) {
+        if (VoxyBackend.isVulkan()) return;
         if (this.geometryManager.getSectionCount() == 0) return;
 
         this.uploadUniformBuffer(viewport);
@@ -231,6 +354,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     @Override
     public void renderTranslucent(MDICViewport viewport) {
+        if (VoxyBackend.isVulkan()) return;
         if (this.geometryManager.getSectionCount() == 0) return;
 
         glEnable(GL_BLEND);
@@ -260,6 +384,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     @Override
     public void buildDrawCalls(MDICViewport viewport) {
+        if (VoxyBackend.isVulkan()) return;
         if (this.geometryManager.getSectionCount() == 0) return;
         this.uploadUniformBuffer(viewport);
         //Can do a sneeky trick, since the sectionRenderList is a list to things to render, it invokes the culler
@@ -368,9 +493,156 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     @Override
     public void renderTemporal(MDICViewport viewport) {
+        if (VoxyBackend.isVulkan()) return;
         if (this.geometryManager.getSectionCount() == 0) return;
         //Render temporal
         this.renderTerrain(viewport, TEMPORAL_OFFSET*5*4, 4*5, Math.min(this.geometryManager.getSectionCount(), TEMPORAL_DRAW_COUNT));
+    }
+
+    /** Vulkan path: draw directly into the render pass Sodium/Iris already opened. */
+    public void renderVulkan(MDICViewport viewport, RenderPass pass, RenderTarget target,
+                             VoxyTextureView depthSamplerView) {
+        if (this.geometryManager.getSectionCount() == 0) return;
+
+        // Read the attachments from the actual pass so Iris MRT layouts are
+        // represented instead of assuming Sodium's single colour target.
+        List<GpuFormat> colorFormats = VoxyVk.colorFormats(pass);
+        GpuFormat depthFormat = target.getDepthTexture().getFormat();
+        if (this.vkGraphics == null || !colorFormats.equals(this.vkColorFormats) || depthFormat != this.vkDepthFormat) {
+            if (this.vkGraphics != null) this.vkGraphics.close();
+            this.vkGraphics = new VulkanLoDPipelines(this.properties, colorFormats, depthFormat);
+            this.vkColorFormats = colorFormats;
+            this.vkDepthFormat = depthFormat;
+        }
+
+        uploadUniformBufferVulkan(viewport);
+
+        VkCommandBuffer commandBuffer = VoxyVk.commandBuffer(pass);
+        transitionView(commandBuffer, this.vkAtlasView, VK_IMAGE_ASPECT_COLOR_BIT);
+        transitionView(commandBuffer, this.vkLightmapView, VK_IMAGE_ASPECT_COLOR_BIT);
+        int depthAspect = depthSamplerView.format() != null && depthSamplerView.format().hasDepthAspect()
+            ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        transitionView(commandBuffer, depthSamplerView, depthAspect);
+        VoxyVk.fullBarrier(commandBuffer);
+
+        // Everything below is recorded into the same command buffer as the
+        // draw, so cull results are visible to command generation this frame.
+        this.vkPrep.bind();
+        this.vkPrep.bindBuffer(0, this.vkUniform);
+        this.vkPrep.bindBuffer(1, viewport.drawCountCallBuffer);
+        this.vkPrep.bindBuffer(2, viewport.getRenderList());
+        this.vkPrep.record(commandBuffer, 1, 1, 1);
+        VoxyVk.fullBarrier(commandBuffer);
+
+        this.vkGraphics.setCullResources(this.vkUniform, this.geometryManager.getMetadataBuffer(),
+            viewport.visibilityBuffer, viewport.indirectLookupBuffer);
+        this.vkGraphics.drawCull(commandBuffer, viewport.drawCountCallBuffer, SharedIndexBuffer.INSTANCE.buffer());
+        VoxyVk.fullBarrier(commandBuffer);
+
+        generateDrawCallsVulkan(viewport, commandBuffer);
+
+        this.vkGraphics.setTerrainResources(this.vkUniform, this.geometryManager.getGeometryBuffer(),
+            this.modelStore.modelBuffer, this.modelStore.modelColourBuffer, viewport.positionScratchBuffer,
+            this.vkAtlasView, this.modelStore.blockSamplerVk, this.vkLightmapView, this.vkLightmapSampler,
+            depthSamplerView, this.vkDepthSampler);
+
+        int maxOpaque = Math.min((int)(this.geometryManager.getSectionCount()*4.4f+128), OPAQUE_DRAW_COUNT);
+        this.vkGraphics.drawTerrain(commandBuffer, false, viewport.drawCallBuffer, 0,
+            viewport.drawCountCallBuffer, 4*3L, maxOpaque, SharedIndexBuffer.INSTANCE.buffer());
+
+        int maxTranslucent = Math.min(this.geometryManager.getSectionCount(), TRANSLUCENT_DRAW_COUNT);
+        if (maxTranslucent > 0) {
+            this.vkGraphics.drawTerrain(commandBuffer, true, viewport.drawCallBuffer, TRANSLUCENT_OFFSET*5*4L,
+                viewport.drawCountCallBuffer, 4*4L, maxTranslucent, SharedIndexBuffer.INSTANCE.buffer());
+        }
+        VoxyVk.fullBarrier(commandBuffer);
+    }
+
+    private void generateDrawCallsVulkan(MDICViewport viewport, VkCommandBuffer commandBuffer) {
+        this.vkDistanceCountBuffer.zeroRange(0, 1024*4);
+        VoxyVk.fullBarrier(commandBuffer);
+
+        this.vkCommandGen.bind();
+        this.vkCommandGen.bindBuffer(0, this.vkUniform);
+        this.vkCommandGen.bindBuffer(1, viewport.drawCallBuffer);
+        this.vkCommandGen.bindBuffer(2, viewport.drawCountCallBuffer);
+        this.vkCommandGen.bindBuffer(3, this.geometryManager.getMetadataBuffer());
+        this.vkCommandGen.bindBuffer(4, viewport.visibilityBuffer);
+        this.vkCommandGen.bindBuffer(5, viewport.indirectLookupBuffer);
+        this.vkCommandGen.bindBuffer(6, viewport.positionScratchBuffer);
+        this.vkCommandGen.bindBuffer(7, this.vkDistanceCountBuffer);
+        if (RenderStatistics.enabled) {
+            this.vkStatisticsBuffer.zero();
+            this.vkCommandGen.bindBuffer(STATISTICS_BUFFER_BINDING, this.vkStatisticsBuffer);
+        }
+        this.vkCommandGen.recordIndirect(commandBuffer, viewport.drawCountCallBuffer, 0);
+        VoxyVk.fullBarrier(commandBuffer);
+
+        this.vkPrefixSum.bind();
+        this.vkPrefixSum.bindBuffer(0, this.vkDistanceCountBuffer);
+        this.vkPrefixSum.record(commandBuffer, 1, 1, 1);
+        VoxyVk.fullBarrier(commandBuffer);
+
+        this.vkTranslucentGen.bind();
+        this.vkTranslucentGen.bindBuffer(0, this.vkUniform);
+        this.vkTranslucentGen.bindBuffer(1, viewport.drawCallBuffer);
+        this.vkTranslucentGen.bindBuffer(2, viewport.drawCountCallBuffer);
+        this.vkTranslucentGen.bindBuffer(3, this.geometryManager.getMetadataBuffer());
+        this.vkTranslucentGen.bindBuffer(4, viewport.indirectLookupBuffer);
+        this.vkTranslucentGen.bindBuffer(5, this.vkDistanceCountBuffer);
+        this.vkTranslucentGen.recordIndirect(commandBuffer, viewport.drawCountCallBuffer, 0);
+        VoxyVk.fullBarrier(commandBuffer);
+    }
+
+    private void transitionView(VkCommandBuffer commandBuffer, VoxyTextureView view, int aspect) {
+        try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            long image = VoxyVk.image(view);
+            VoxyVk.transition(commandBuffer, stack, image,
+                VoxyVk.layout(image), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, aspect);
+        }
+    }
+
+    private void buildDrawCallsVulkan(MDICViewport viewport) {
+        uploadUniformBufferVulkan(viewport);
+
+        this.vkPrep.bind();
+        this.vkPrep.bindBuffer(0, this.vkUniform);
+        this.vkPrep.bindBuffer(1, viewport.drawCountCallBuffer);
+        this.vkPrep.bindBuffer(2, viewport.getRenderList());
+        this.vkPrep.dispatch(1, 1, 1);
+        VoxyGpu.memoryBarrier();
+
+        this.vkDistanceCountBuffer.zeroRange(0, 1024*4);
+        this.vkCommandGen.bind();
+        this.vkCommandGen.bindBuffer(0, this.vkUniform);
+        this.vkCommandGen.bindBuffer(1, viewport.drawCallBuffer);
+        this.vkCommandGen.bindBuffer(2, viewport.drawCountCallBuffer);
+        this.vkCommandGen.bindBuffer(3, this.geometryManager.getMetadataBuffer());
+        this.vkCommandGen.bindBuffer(4, viewport.visibilityBuffer);
+        this.vkCommandGen.bindBuffer(5, viewport.indirectLookupBuffer);
+        this.vkCommandGen.bindBuffer(6, viewport.positionScratchBuffer);
+        this.vkCommandGen.bindBuffer(7, this.vkDistanceCountBuffer);
+        if (RenderStatistics.enabled) {
+            this.vkStatisticsBuffer.zero();
+            this.vkCommandGen.bindBuffer(STATISTICS_BUFFER_BINDING, this.vkStatisticsBuffer);
+        }
+        this.vkCommandGen.dispatchIndirect(viewport.drawCountCallBuffer, 0);
+        VoxyGpu.memoryBarrier();
+
+        this.vkPrefixSum.bind();
+        this.vkPrefixSum.bindBuffer(0, this.vkDistanceCountBuffer);
+        this.vkPrefixSum.dispatch(1, 1, 1);
+        VoxyGpu.memoryBarrier();
+
+        this.vkTranslucentGen.bind();
+        this.vkTranslucentGen.bindBuffer(0, this.vkUniform);
+        this.vkTranslucentGen.bindBuffer(1, viewport.drawCallBuffer);
+        this.vkTranslucentGen.bindBuffer(2, viewport.drawCountCallBuffer);
+        this.vkTranslucentGen.bindBuffer(3, this.geometryManager.getMetadataBuffer());
+        this.vkTranslucentGen.bindBuffer(4, viewport.indirectLookupBuffer);
+        this.vkTranslucentGen.bindBuffer(5, this.vkDistanceCountBuffer);
+        this.vkTranslucentGen.dispatchIndirect(viewport.drawCountCallBuffer, 0);
+        VoxyGpu.memoryBarrier();
     }
 
     @Override
@@ -386,6 +658,23 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     @Override
     public void free() {
+        if (VoxyBackend.isVulkan()) {
+            if (this.vkGraphics != null) this.vkGraphics.close();
+            this.vkPrep.close();
+            this.vkCommandGen.close();
+            this.vkPrefixSum.close();
+            this.vkTranslucentGen.close();
+            this.vkUniform.close();
+            this.vkDistanceCountBuffer.close();
+            this.vkStatisticsBuffer.close();
+            this.vkAtlasView.close();
+            this.vkDepthSampler.close();
+            this.vkLightmapView.close();
+            this.vkLightmapSampler.close();
+            this.vkLightmapTexture.close();
+            MemoryUtil.memFree(this.vkUniformData);
+            return;
+        }
         this.uniform.free();
         this.distanceCountBuffer.free();
         this.translucentTerrainShader.free();

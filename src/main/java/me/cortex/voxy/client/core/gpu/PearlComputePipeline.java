@@ -320,17 +320,24 @@ final class PearlComputePipeline implements VoxyComputePipeline {
 
     @Override
     public void dispatch(int groupX, int groupY, int groupZ) {
-        submit(stack -> {
-            vkCmdDispatch(stack.commandBuffer(), groupX, groupY, groupZ);
-        });
+        submit(commandBuffer -> vkCmdDispatch(commandBuffer, groupX, groupY, groupZ));
     }
 
     @Override
     public void dispatchIndirect(VoxyBuffer buffer, long offset) {
         long vkBuffer = ((VulkanGpuBuffer) buffer.pearl()).vkBuffer();
-        submit(stack -> {
-            vkCmdDispatchIndirect(stack.commandBuffer(), vkBuffer, offset);
-        });
+        submit(commandBuffer -> vkCmdDispatchIndirect(commandBuffer, vkBuffer, offset));
+    }
+
+    @Override
+    public void record(VkCommandBuffer commandBuffer, int groupX, int groupY, int groupZ) {
+        recordCommands(commandBuffer, cb -> vkCmdDispatch(cb, groupX, groupY, groupZ));
+    }
+
+    @Override
+    public void recordIndirect(VkCommandBuffer commandBuffer, VoxyBuffer buffer, long offset) {
+        long vkBuffer = ((VulkanGpuBuffer) buffer.pearl()).vkBuffer();
+        recordCommands(commandBuffer, cb -> vkCmdDispatchIndirect(cb, vkBuffer, offset));
     }
 
     private void submit(DispatchConsumer dispatch) {
@@ -349,6 +356,23 @@ final class PearlComputePipeline implements VoxyComputePipeline {
                 .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             check(vkBeginCommandBuffer(commandBuffer, beginInfo), "vkBeginCommandBuffer");
 
+            recordCommands(commandBuffer, dispatch);
+
+            check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
+
+            var submitInfo = VkSubmitInfo.calloc(stack)
+                .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                .pCommandBuffers(stack.pointers(commandBuffer));
+            check(vkResetFences(this.vk, stack.longs(this.fence)), "vkResetFences");
+            check(vkQueueSubmit(this.queue, submitInfo, this.fence), "vkQueueSubmit");
+            check(vkWaitForFences(this.vk, stack.longs(this.fence), true, Long.MAX_VALUE), "vkWaitForFences");
+
+            vkFreeCommandBuffers(this.vk, this.commandPool, commandBuffer);
+        }
+    }
+
+    private void recordCommands(VkCommandBuffer commandBuffer, DispatchConsumer dispatch) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
             var globalBarrier = VkMemoryBarrier.calloc(1, stack)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
                 .srcAccessMask(VK_ACCESS_MEMORY_WRITE_BIT)
@@ -369,7 +393,7 @@ final class PearlComputePipeline implements VoxyComputePipeline {
                 vkCmdPushConstants(commandBuffer, this.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                     0, this.pushConstants.duplicate());
             }
-            dispatch.accept(new DispatchContext(commandBuffer));
+            dispatch.accept(commandBuffer);
 
             var postBarrier = VkMemoryBarrier.calloc(1, stack)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
@@ -377,17 +401,6 @@ final class PearlComputePipeline implements VoxyComputePipeline {
                 .dstAccessMask(VK_ACCESS_MEMORY_READ_BIT);
             vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, postBarrier, null, null);
-
-            check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
-
-            var submitInfo = VkSubmitInfo.calloc(stack)
-                .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                .pCommandBuffers(stack.pointers(commandBuffer));
-            check(vkResetFences(this.vk, stack.longs(this.fence)), "vkResetFences");
-            check(vkQueueSubmit(this.queue, submitInfo, this.fence), "vkQueueSubmit");
-            check(vkWaitForFences(this.vk, stack.longs(this.fence), true, Long.MAX_VALUE), "vkWaitForFences");
-
-            vkFreeCommandBuffers(this.vk, this.commandPool, commandBuffer);
             this.pendingTransitions.clear();
         }
     }
@@ -423,10 +436,8 @@ final class PearlComputePipeline implements VoxyComputePipeline {
     }
 
     private interface DispatchConsumer {
-        void accept(DispatchContext context);
+        void accept(VkCommandBuffer commandBuffer);
     }
-
-    private record DispatchContext(VkCommandBuffer commandBuffer) {}
 
     private record LayoutTransition(int oldLayout, int newLayout, int aspectMask) {}
 }

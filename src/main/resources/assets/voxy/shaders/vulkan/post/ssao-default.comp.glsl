@@ -11,7 +11,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0, rgba8) uniform writeonly restrict image2D colourTexOut;
 layout(binding = 1) uniform sampler2D colourTex;
-layout(binding = 2) uniform sampler2D depthTex;
+layout(binding = 8) uniform sampler2D depthTex;
 
 //These defines are definatly going to break some shaders somehow
 

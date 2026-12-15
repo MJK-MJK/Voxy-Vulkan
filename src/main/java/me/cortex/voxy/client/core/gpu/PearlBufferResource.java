@@ -11,7 +11,10 @@ final class PearlBufferResource implements VoxyBuffer {
     private final GpuBuffer buffer;
 
     PearlBufferResource(long size, int glFlags, String label) {
-        this.buffer = VoxyGpu.device().createBuffer(() -> label, VoxyFormats.bufferUsage(glFlags), size);
+        // RenderPearl's public usage flags cannot request STORAGE_BUFFER, which
+        // every Voxy SSBO needs. Allocate directly from the Vulkan backend while
+        // keeping the GpuBuffer/VulkanGpuBuffer contract used by its encoders.
+        this.buffer = RawVulkanBuffer.create(VoxyGpu.vulkanDevice(), label, size);
     }
 
     @Override

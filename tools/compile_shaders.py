@@ -89,6 +89,21 @@ def vulkanize(source: str, epilogue: str | None) -> str:
         # extension line is not accepted by glslang's Vulkan front end.
         if "shader_draw_parameters" in line and line.lstrip().startswith("#extension"):
             continue
+        # The OpenGL terrain shaders reuse bindings for samplers and SSBOs,
+        # which is legal in GL but invalid in a single Vulkan descriptor set.
+        # Move atlas/light/depth samplers to dedicated bindings.
+        line = re.sub(r"(#define\s+BLOCK_MODEL_TEXTURE_BINDING\s+)\d+", r"\g<1>6", line)
+        line = re.sub(r"(#define\s+LIGHTING_SAMPLER_BINDING\s+)\d+", r"\g<1>7", line)
+        line = re.sub(
+            r"layout\s*\(\s*binding\s*=\s*0\s*\)\s*uniform\s+sampler2D\s+blockModelAtlas\s*;",
+            "layout(binding = 6) uniform sampler2D blockModelAtlas;",
+            line,
+        )
+        line = re.sub(
+            r"layout\s*\(\s*binding\s*=\s*2\s*\)\s*uniform\s+sampler2D\s+depthTex\s*;",
+            "layout(binding = 8) uniform sampler2D depthTex;",
+            line,
+        )
         uniform = LOCATION_UNIFORM_RE.match(line)
         if uniform:
             decl = uniform.group("decl").strip()

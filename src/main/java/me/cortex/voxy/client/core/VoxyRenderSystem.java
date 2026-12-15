@@ -1,5 +1,7 @@
 package me.cortex.voxy.client.core;
 
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.backend.opengl.GlConst;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import me.cortex.voxy.client.TimingStatistics;
@@ -26,6 +28,7 @@ import me.cortex.voxy.client.core.rendering.section.geometry.IGeometryData;
 import me.cortex.voxy.client.core.rendering.util.DownloadStream;
 import me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
+import me.cortex.voxy.client.core.gpu.VoxyStaging;
 import me.cortex.voxy.client.core.util.GPUTiming;
 import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.common.Logger;
@@ -96,20 +99,25 @@ public class VoxyRenderSystem {
         }
 
         //Fking HATE EVERYTHING AAAAAAAAAAAAAAAA
-        int[] oldBufferBindings = new int[10];
-        for (int i = 0; i < oldBufferBindings.length; i++) {
-            oldBufferBindings[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
+        int[] oldBufferBindings = null;
+        if (VoxyBackend.isOpenGL()) {
+            oldBufferBindings = new int[10];
+            for (int i = 0; i < oldBufferBindings.length; i++) {
+                oldBufferBindings[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
+            }
         }
 
         try {
-            //wait for opengl to be finished, this should hopefully ensure all memory allocations are free
-            glFinish();
-            glFinish();
+            if (VoxyBackend.isOpenGL()) {
+                //wait for opengl to be finished, this should hopefully ensure all memory allocations are free
+                glFinish();
+                glFinish();
+            }
 
             this.worldIn = world;
 
             this.properties = RenderProperties.getRenderProperties();
-            this.visbleSectionStream = new StreamedBoundStore();
+            this.visbleSectionStream = VoxyBackend.isVulkan() ? null : new StreamedBoundStore();
             var backendFactory = getRenderBackendFactory();
             {
                 this.modelService = new ModelBakerySubsystem(world.getMapper());
@@ -171,7 +179,7 @@ public class VoxyRenderSystem {
                 this.setRenderDistance(VoxyConfig.CONFIG.sectionRenderDistance);
             }
 
-            this.boundOutlineRenderer = new BoundRenderer(this.pipeline);
+            this.boundOutlineRenderer = VoxyBackend.isVulkan() ? null : new BoundRenderer(this.pipeline);
 
             Logger.info("Voxy render system created with " + this.geometryData.getMaxCapacity() + " geometry capacity, using pipeline '" + this.pipeline.getClass().getSimpleName() + "' with renderer '" + sectionRenderer.getClass().getSimpleName() + "'");
         } catch (RuntimeException e) {
@@ -179,14 +187,16 @@ public class VoxyRenderSystem {
             throw e;
         }
 
-        for (int i = 0; i < oldBufferBindings.length; i++) {
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, oldBufferBindings[i]);
-        }
+        if (oldBufferBindings != null) {
+            for (int i = 0; i < oldBufferBindings.length; i++) {
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, oldBufferBindings[i]);
+            }
 
-        for (int i = 0; i < 12; i++) {
-            GlStateManager._activeTexture(GlConst.GL_TEXTURE0+i);
-            GlStateManager._bindTexture(0);
-            glBindSampler(i, 0);
+            for (int i = 0; i < 12; i++) {
+                GlStateManager._activeTexture(GlConst.GL_TEXTURE0+i);
+                GlStateManager._bindTexture(0);
+                glBindSampler(i, 0);
+            }
         }
     }
 
@@ -423,6 +433,50 @@ public class VoxyRenderSystem {
     }
 
 
+    /**
+     * Vulkan entry point. The active RenderPearl pass and its target are
+     * supplied by Sodium/Iris; no OpenGL framebuffer or state machine is used.
+     */
+    public void renderOpaqueVulkan(Viewport<?> viewport, RenderPass pass, RenderTarget target) {
+        if (viewport == null || viewport.width <= 0 || viewport.height <= 0) {
+            if (viewport != null) {
+                Logger.error("Viewport size was zero, skipping Voxy Vulkan frame");
+            }
+            return;
+        }
+        if (target == null || !target.hasDepth()) {
+            Logger.error("Active render pass has no depth target, skipping Voxy Vulkan frame");
+            return;
+        }
+
+        TimingStatistics.resetSamplers();
+        TimingStatistics.all.start();
+        GPUTiming.INSTANCE.marker();
+        TimingStatistics.main.start();
+
+        this.pipeline.preSetup(viewport);
+
+        GPUTiming.INSTANCE.marker();
+        this.pipeline.runPipelineVulkan(viewport, pass, target);
+        GPUTiming.INSTANCE.marker();
+
+        TimingStatistics.main.stop();
+        TimingStatistics.postDynamic.start();
+
+        PrintfDebugUtil.tick();
+        VoxyStaging.instance().tick();
+
+        while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ) && VoxyClient.isFrexActive());
+        TimingStatistics.H.start();
+        do { this.modelService.tick(); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
+        TimingStatistics.H.stop();
+
+        GPUTiming.INSTANCE.marker();
+        TimingStatistics.postDynamic.stop();
+        GPUTiming.INSTANCE.tick();
+        TimingStatistics.all.stop();
+    }
+
 
     private void autoBalanceSubDivSize() {
         //only increase quality while there are very few mesh queues, this stops,
@@ -515,10 +569,13 @@ public class VoxyRenderSystem {
             return false;
         }
         //If frex is running we must tick everything to ensure correctness
-        UploadStream.INSTANCE.tick();
-        //Done here as is allows less gl state resetup
+        if (VoxyBackend.isVulkan()) {
+            VoxyStaging.instance().tick();
+        } else {
+            UploadStream.INSTANCE.tick();
+        }
         this.modelService.tick();
-        GL11.glFinish();
+        if (VoxyBackend.isOpenGL()) GL11.glFinish();
         return this.nodeManager.hasWork() || this.renderGen.getTaskCount()!=0 || !this.modelService.areQueuesEmpty();
     }
 
@@ -534,7 +591,11 @@ public class VoxyRenderSystem {
     }
 
     public void addDebugInfo(List<String> debug) {
-        debug.add("Buf/Tex [#/Mb]: [" + GlBuffer.getCount() + "/" + (GlBuffer.getTotalSize()/1_000_000) + "],[" + GlTexture.getCount() + "/" + (GlTexture.getEstimatedTotalSize()/1_000_000)+"]");
+        if (VoxyBackend.isVulkan()) {
+            debug.add("Backend: " + VoxyBackend.name() + " (RenderPearl)");
+        } else {
+            debug.add("Buf/Tex [#/Mb]: [" + GlBuffer.getCount() + "/" + (GlBuffer.getTotalSize()/1_000_000) + "],[" + GlTexture.getCount() + "/" + (GlTexture.getEstimatedTotalSize()/1_000_000)+"]");
+        }
         {
             this.modelService.addDebugData(debug);
             this.renderGen.addDebugData(debug);
@@ -553,7 +614,8 @@ public class VoxyRenderSystem {
 
     public void shutdown() {
         Logger.info("Flushing download stream");
-        DownloadStream.INSTANCE.flushWaitClear();
+        if (VoxyBackend.isVulkan()) VoxyStaging.instance().flushWaitClear();
+        else DownloadStream.INSTANCE.flushWaitClear();
         Logger.info("Shutting down rendering");
         try {
             //Cleanup callbacks
@@ -572,7 +634,7 @@ public class VoxyRenderSystem {
                 this.geoRef.clean();
             }
 
-            this.boundOutlineRenderer.free();
+            if (this.boundOutlineRenderer != null) this.boundOutlineRenderer.free();
             if (this.visbleSectionStream != null) {
                 this.visbleSectionStream.free();
             }
@@ -589,7 +651,8 @@ public class VoxyRenderSystem {
 
 
         Logger.info("Flushing download stream");
-        DownloadStream.INSTANCE.flushWaitClear();
+        if (VoxyBackend.isVulkan()) VoxyStaging.instance().flushWaitClear();
+        else DownloadStream.INSTANCE.flushWaitClear();
 
         //Release hold on the world
         this.worldIn.releaseRef();

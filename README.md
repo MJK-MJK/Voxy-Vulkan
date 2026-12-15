@@ -4,7 +4,7 @@ Voxy 是一款借助细节层级（LoD，Level of Detail）技术为 Minecraft �
 
 ## 本分支说明
 
-本分支以最新版 Iris 与 Sodium 为目标，在原项目基础上完成了渲染 API 迁移、光影包兼容增强，以及 BSL 场景下远景 LoD 渲染问题的持续修复；同时开始 RenderPearl 多后端迁移：新增后端识别，Vulkan 不再被硬性拒绝。当前构建配置对应：
+本分支以最新版 Iris 与 Sodium 为目标，在原项目基础上完成了渲染 API 迁移、光影包兼容增强，以及 BSL 场景下远景 LoD 渲染问题的持续修复；同时完成 RenderPearl 多后端迁移：Vulkan LoD 已接入当前 RenderPearl 渲染通道，OpenGL / Iris / Sodium 路径保持不变。当前构建配置对应：
 
 | 组件 | 版本 |
 | --- | --- |
@@ -29,7 +29,7 @@ Voxy 是一款借助细节层级（LoD，Level of Detail）技术为 Minecraft �
 - 移除 `MixinMinecraft` 中对 `VulkanBackend` 的硬性拒绝。选择 Vulkan 时，Minecraft 不再因 Voxy 而创建后端失败。
 - 当前渲染支持矩阵：
   - **OpenGL**：Voxy LoD 完整可用，Iris / 光影包兼容修复均在此路径生效。
-  - **Vulkan**：Voxy 会记录警告并自动禁用 LoD，避免调用不兼容的 OpenGL API；游戏可正常使用 Vulkan 后端。
+  - **Vulkan**：Voxy LoD 已启用。LoD 直接在 Sodium/Iris 已打开的 RenderPearl pass 中绘制，不再创建 OpenGL FBO、blit 或全局状态；游戏仍可正常使用 Vulkan 后端。
 - 资源层已开始后端无关化：新增 `core.gpu` 包，提供 `VoxyBuffer`、`VoxyTexture`、`VoxyTextureView` 与 `VoxySampler` 接口；OpenGL 实现继续复用原有 raw GL 资源，Vulkan 实现通过 RenderPearl 的 `GpuDevice` 创建 buffer、texture、view 与 sampler，并完成 GL 格式/usage 标识到 RenderPearl 的映射。
 - framebuffer 层新增 `VoxyFramebuffer` / `VoxyRenderPass` 抽象：OpenGL 实现沿用 `GlFramebuffer`，Vulkan 实现基于 RenderPearl 的 `RenderPassDescriptor` 创建显式 render pass，避免依赖全局 FBO 绑定状态。
 - compute 管线新增 `VoxyComputePipeline` / `VoxyCompute` 抽象：OpenGL 实现沿用现有 GLSL program 与 `glDispatchCompute`；Vulkan 实现直接复用 RenderPearl 持有的 Vulkan device，从 SPIR-V 创建 compute pipeline、descriptor set，并支持 direct 与 indirect dispatch。
@@ -37,8 +37,10 @@ Voxy 是一款借助细节层级（LoD，Level of Detail）技术为 Minecraft �
 - 新增 `VoxySpirv` 资源加载器，可按需读取离线生成的 `.spv`；`VoxyCompute` 也提供了按 shader id / variant 自动加载 SPIR-V 的入口。Vulkan compute pipeline 现支持 push constant，覆盖了离线编译时由 `layout(location=...) uniform` 转换而来的参数。
 - 新增 `VoxyGraphicsPipeline` 与 `VulkanFullscreenBlit`：图形管线直接走 RenderPearl 的 `RenderPipeline` / `CompiledRenderPipeline` 与 `RenderPass`，而非 raw Vulkan，因此可与 Minecraft/Iris 的 Vulkan 渲染通道处于同一同步范围。`VoxyShaderSource` 负责把预处理后的 Vulkan GLSL 提供给 RenderPearl 编译器。
 - 新增后端无关的 `VoxyStaging` 上传/下载流：OpenGL 实现逐调用委托原有的 `UploadStream` / `DownloadStream` 单例，保证零回归；Vulkan 实现基于 RenderPearl 的持久映射缓冲与命令编码器拷贝。`AsyncNodeManager`、`NodeCleaner` 与 `HierarchicalOcclusionTraverser` 三个核心计算类的 compute pass 已切换到 `VoxyComputePipeline` + `VoxyBuffer` + `VoxyStaging`：`scatter`、`memcpy`、`sort_visibility`、`result_transformer`、`batch_visibility_set` 与层级遍历均按 shader id / variant 加载离线 SPIR-V，buffer 绑定、UBO、标量 uniform 与 direct/indirect dispatch 统一走抽象管线。GL 实现精确复现原先的 `bind → 绑定 → uniform → dispatch` 调用顺序，OpenGL 路径行为不变。`GlBufferView` 提供对既有 raw GL buffer 的非拥有视图，便于渐进迁移。
-- 本轮继续打通 Vulkan LoD：层级遍历已完成后端无关化，HiZ binding 改为 combined image sampler；新增 `VoxyVk` 管理 Vulkan 图像布局，`PearlComputePipeline` 在 dispatch 前后插入全局 memory barrier、支持 combined sampler 并修正遍历队列索引 push constant 偏移。`HiZBuffer` 新增 Vulkan 实现，使用 RenderPearl 显式 render pass 逐级降采样深度图。几何缓冲、模型缓冲/图集、共享索引缓冲均改为 `VoxyBuffer`/`VoxyTexture` 创建，相关上传改走 `VoxyStaging`。
-- 完整的 Vulkan LoD 绘制仍未打通：`MDICSectionRenderer` 的地形与剔除 pass 仍依赖 raw GL 状态和 `glMultiDrawElementsIndirectCountARB`，RenderPearl 26.3 的公开 `RenderPass` 未暴露 multi-draw-indirect-count。下一步需要在 RenderPearl 设备上实现带 SSBO + draw-indirect-count 的 raw Vulkan graphics pass，并把 `VoxyRenderSystem`/`AbstractRenderPipeline` 的帧级 GL 状态改成后端分支。因此在这些工作完成前，Vulkan 下 LoD 仍自动禁用；OpenGL / Iris / 光影包 / Sodium 路径未受影响，离线构建与 jar 导出已验证通过。
+- 本轮继续打通 Vulkan LoD：层级遍历已完成后端无关化，HiZ binding 改为 combined image sampler；新增 `VoxyVk` 管理 Vulkan 图像布局与当前命令缓冲，`PearlComputePipeline` 在 dispatch 前后插入全局 memory barrier、支持 combined sampler，并可把 compute dispatch 直接录进现有 Vulkan 命令缓冲。这样 prep、cull、commandgen、prefix sum、半透明排序与地形绘制可在同一 pass 内严格按帧同步。`HiZBuffer` 新增 Vulkan 实现，使用 RenderPearl 显式 render pass 逐级降采样深度图；片元级深度剔除采样 HiZ 第 0 级，避免读写同一张深度附件。
+- 新增 `RawVulkanBuffer`：复用 RenderPearl 的 VMA 分配器，但补上公共 API 无法表达的 `STORAGE_BUFFER` / `INDIRECT_BUFFER` usage，使所有 SSBO、indirect 参数与 draw call buffer 都能被 raw graphics pass 绑定。新增 `VulkanLoDPipelines`：用 dynamic rendering 创建 cull / opaque / translucent 三套 raw Vulkan 图形管线，提供 UBO、SSBO 与 combined sampler descriptor，并用 `vkCmdDrawIndexedIndirectCount` 替代 `glMultiDrawElementsIndirectCountARB`。颜色附件格式直接读取当前 RenderPearl pass，可覆盖 Iris 多 render target 布局；未使用的附件以 `VK_FORMAT_UNDEFINED` 传入。
+- `MDICSectionRenderer` 改为双路径：OpenGL 仍走原有 GL shader、GL buffer 与 `glMultiDrawElementsIndirectCountARB`；Vulkan 走 compute 生成 draw call + raw graphics 直接绘制。新增 `VulkanRenderPipeline`，Vulkan 下不创建 GL framebuffer/sampler/blit，不构造 GL-only 的 Iris pipeline，也不调用 `GlStateManager`；Sodium mixin 改为传入 `RenderPass` 与 `RenderTarget`。`VoxyBackend.supportsVoxyRendering()` 现已允许 Vulkan。
+- 验证结果：49/49 个 Vulkan GLSL 变体成功编译为 SPIR-V，`./gradlew.bat build --offline` 成功，jar 已包含 LoD cull / opaque / translucent 的 `.spv` 资源。由于当前环境无法运行实机客户端，Vulkan LoD 的最终画面表现仍需在实际游戏/驱动上确认；已知限制是 Vulkan 路径使用预编译的 Voxy SPIR-V，并不会把 Iris 光影包的 `voxy_opaque.glsl` / `voxy_translucent.glsl` 注入 Voxy 的地形片元，光影包后处理仍会作用于最终 pass。若特定驱动出现问题，可通过禁用 Voxy 回退到原版渲染。
 
 ### 3. 光影包兼容性增强
 

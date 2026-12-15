@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core.rendering;
 
 import me.cortex.voxy.client.core.RenderProperties;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gpu.VoxyBuffer;
 import me.cortex.voxy.client.core.rendering.util.DepthFramebuffer;
 import me.cortex.voxy.client.core.rendering.util.HiZBuffer;
@@ -13,7 +14,7 @@ import java.lang.reflect.Field;
 public abstract class Viewport <A extends Viewport<A>> {
     //public final HiZBuffer2 hiZBuffer = new HiZBuffer2();
     public final HiZBuffer hiZBuffer;
-    public final DepthFramebuffer depthBoundingBuffer = new DepthFramebuffer();
+    public final DepthFramebuffer depthBoundingBuffer;
 
     private static final Field planesField;
     static {
@@ -57,6 +58,7 @@ public abstract class Viewport <A extends Viewport<A>> {
 
         this.properties = properties;
         this.hiZBuffer = new HiZBuffer(properties);
+        this.depthBoundingBuffer = VoxyBackend.isVulkan() ? null : new DepthFramebuffer();
     }
 
     public final void delete() {
@@ -65,7 +67,7 @@ public abstract class Viewport <A extends Viewport<A>> {
 
     protected void delete0() {
         this.hiZBuffer.free();
-        this.depthBoundingBuffer.free();
+        if (this.depthBoundingBuffer != null) this.depthBoundingBuffer.free();
     }
 
     public A setVanillaProjection(Matrix4fc projection) {
@@ -121,7 +123,7 @@ public abstract class Viewport <A extends Viewport<A>> {
                 (float) (this.cameraY-(sy<<5)),
                 (float) (this.cameraZ-(sz<<5)));
 
-        if (this.depthBoundingBuffer.resize(this.width, this.height)) {
+        if (this.depthBoundingBuffer != null && this.depthBoundingBuffer.resize(this.width, this.height)) {
             this.depthBoundingBuffer.clear(this.properties.inverseClearDepth());
         }
 

@@ -326,14 +326,14 @@ public class ModelFactory {
     private static void uploadBuffer(VoxyBuffer target, long offset, MemoryBuffer source) {
         VoxyStaging staging = VoxyStaging.instance();
         long ptr = staging.upload(target, offset, source.size);
-        source.cpyTo(staging.uploadBaseAddress() + ptr);
+        source.cpyTo(ptr);
         staging.commit();
     }
 
     private static void uploadInt(VoxyBuffer target, long offset, int value) {
         VoxyStaging staging = VoxyStaging.instance();
         long ptr = staging.upload(target, offset, 4);
-        MemoryUtil.memPutInt(staging.uploadBaseAddress() + ptr, value);
+        MemoryUtil.memPutInt(ptr, value);
         staging.commit();
     }
 

@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core.rendering.hierachical;
 
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.AutoBindingShader;
 import me.cortex.voxy.client.core.gl.shader.Shader;
@@ -14,7 +15,6 @@ import me.cortex.voxy.client.core.gpu.VoxyStaging;
 import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.Binding;
 import me.cortex.voxy.client.core.gpu.VoxyComputePipeline.DescriptorType;
 import me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil;
-import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.system.MemoryUtil;
 
@@ -41,7 +41,7 @@ public class NodeCleaner {
     static final int OUTPUT_COUNT = 256;
 
 
-    private final AutoBindingShader sorterShader = Shader.makeAuto(PrintfDebugUtil.PRINTF_processor)
+    private final AutoBindingShader sorterShader = VoxyBackend.isVulkan() ? null : Shader.makeAuto(PrintfDebugUtil.PRINTF_processor)
             .define("WORK_SIZE", SORTING_WORKER_SIZE)
             .define("ELEMS_PER_THREAD", WORK_PER_THREAD)
             .define("OUTPUT_SIZE", OUTPUT_COUNT)
@@ -51,7 +51,7 @@ public class NodeCleaner {
             .add(ShaderType.COMPUTE, "voxy:lod/hierarchical/cleaner/sort_visibility.comp")
             .compile();
 
-    private final AutoBindingShader resultTransformerShader = Shader.makeAuto()
+    private final AutoBindingShader resultTransformerShader = VoxyBackend.isVulkan() ? null : Shader.makeAuto()
             .define("OUTPUT_SIZE", OUTPUT_COUNT)
             .define("MIN_ID_BUFFER_BINDING", 0)
             .define("NODE_BUFFER_BINDING", 1)
@@ -60,7 +60,7 @@ public class NodeCleaner {
             .add(ShaderType.COMPUTE, "voxy:lod/hierarchical/cleaner/result_transformer.comp")
             .compile();
 
-    private final AutoBindingShader batchClearShader = Shader.makeAuto()
+    private final AutoBindingShader batchClearShader = VoxyBackend.isVulkan() ? null : Shader.makeAuto()
             .define("VISIBILITY_BUFFER_BINDING", 0)
             .define("LIST_BUFFER_BINDING", 1)
             .add(ShaderType.COMPUTE, "voxy:lod/hierarchical/cleaner/batch_visibility_set.comp")
@@ -97,12 +97,15 @@ public class NodeCleaner {
         this.visibilityBuffer = VoxyGpu.createBuffer(nodeManager.maxNodeCount*4L, "Voxy visibility");
         this.visibilityBuffer.fill(-1);
 
-        this.batchClearShader
-                .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer.glBuffer());
+        if (this.batchClearShader != null) {
+            this.batchClearShader.ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer.glBuffer());
+        }
 
-        this.sorterShader
-                .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer.glBuffer())
-                .ssbo("OUTPUT_BUFFER_BINDING", this.outputBuffer.glBuffer());
+        if (this.sorterShader != null) {
+            this.sorterShader
+                    .ssbo("VISIBILITY_BUFFER_BINDING", this.visibilityBuffer.glBuffer())
+                    .ssbo("OUTPUT_BUFFER_BINDING", this.outputBuffer.glBuffer());
+        }
 
         /*
         this.nodeManager.setClear(new NodeManager.ICleaner() {
@@ -189,7 +192,7 @@ public class NodeCleaner {
             staging.commit();
 
             this.batchClear.bind();
-            this.batchClear.bindBufferRange(1, staging.uploadBuffer(), addr, UploadStream.alignUpAlloc(count*4));
+            this.batchClear.bindBufferRange(1, staging.uploadBuffer(), addr, VoxyStaging.alignUpAlloc(count*4));
             this.batchClear.uniform1ui(0, count);
             this.batchClear.uniform1ui(1, this.visibilityId);
             VoxyGpu.memoryBarrier();
