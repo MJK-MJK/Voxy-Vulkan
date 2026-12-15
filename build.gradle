@@ -15,6 +15,20 @@ base {
     archivesName = project.archives_base_name
 }
 
+// Optional regeneration of the checked-in Vulkan SPIR-V shaders.
+// Normal builds consume the generated resources and do not require glslang.
+tasks.register('compileVoxySpirv', Exec) {
+    workingDir = rootDir
+    commandLine = ['python', 'tools/compile_shaders.py']
+    inputs.files(fileTree(dir: 'src/main/resources/assets/voxy/shaders', excludes: ['spirv/**']))
+    inputs.files('tools/compile_shaders.py', 'tools/shader_variants.json')
+    outputs.dir('src/main/resources/assets/voxy/shaders/spirv')
+}
+
+tasks.named('processResources') {
+    mustRunAfter tasks.named('compileVoxySpirv')
+}
+
 // Local mirrors are used when present (the Modrinth API is not reachable from this machine).
 // On other machines the original remote repositories are used unchanged.
 def localMavenRepo = file(".analysis/mavenrepo")
