@@ -13,6 +13,12 @@ import org.lwjgl.vulkan.VkBufferCreateInfo;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_COPY_DST;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_COPY_SRC;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_INDIRECT_PARAMETERS;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_INDEX;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_UNIFORM;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_VERTEX;
 import static org.lwjgl.vulkan.VK12.*;
 
 /**
@@ -34,12 +40,24 @@ final class RawVulkanBuffer extends VulkanGpuBuffer {
         | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
         | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
+    /**
+     * RenderPearl validates copies and binds against its own usage bitmask,
+     * not the raw Vulkan bits used to allocate the buffer. In particular
+     * {@code USAGE_COPY_DST} (8) is not implied by
+     * {@code VK_BUFFER_USAGE_TRANSFER_DST_BIT} (2), so report the API-level
+     * capabilities explicitly while keeping the wider Vk allocation above.
+     */
+    private static final int PEARL_USAGE =
+        USAGE_COPY_SRC | USAGE_COPY_DST
+        | USAGE_VERTEX | USAGE_INDEX | USAGE_UNIFORM
+        | USAGE_INDIRECT_PARAMETERS;
+
     private final VulkanDevice device;
     private final long vmaAllocation;
     private boolean closed;
 
     private RawVulkanBuffer(VulkanDevice device, String label, long size, Allocation allocation) {
-        super(allocation.buffer(), VOKY_USAGE, size);
+        super(allocation.buffer(), PEARL_USAGE, size);
         this.device = device;
         this.vmaAllocation = allocation.allocation();
     }
