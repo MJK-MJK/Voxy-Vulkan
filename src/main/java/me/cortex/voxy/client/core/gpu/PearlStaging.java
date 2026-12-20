@@ -2,8 +2,8 @@ package me.cortex.voxy.client.core.gpu;
 
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
-import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.GpuFence;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
@@ -81,16 +81,12 @@ final class PearlStaging implements VoxyStaging {
     @Override
     public void commit() {
         if (this.pending.isEmpty()) return;
-        CommandEncoder encoder = VoxyGpu.device().createCommandEncoder();
+        // Raw Vulkan copies are legal while Sodium/Iris keep a render pass open;
+        // the shared RenderPearl encoder is not.
         for (Copy copy : this.pending) {
-            GpuBufferSlice src = this.uploadBuffer.slice(copy.srcOffset, copy.size);
-            GpuBufferSlice dst = copy.target.slice(copy.dstOffset, copy.size);
-            // RenderPearl expects (source, destination).
-            encoder.copyToBuffer(src, dst);
+            RawVulkanCommands.copyBuffer((VulkanGpuBuffer) this.uploadBuffer, copy.srcOffset,
+                (VulkanGpuBuffer) copy.target, copy.dstOffset, copy.size);
         }
-        GpuFence fence = encoder.createFence();
-        encoder.submit();
-        this.inFlight.add(new Batch(fence, new ArrayList<>(this.pending)));
         this.pending.clear();
         this.uploadCursor = 0;
     }
@@ -114,11 +110,8 @@ final class PearlStaging implements VoxyStaging {
         if (this.downloadCursor > DOWNLOAD_SIZE) {
             throw new IllegalStateException("Voxy download staging overflow");
         }
-        CommandEncoder encoder = VoxyGpu.device().createCommandEncoder();
-        encoder.copyToBuffer(source.pearl().slice(offset, size), this.downloadBuffer.slice(slot, size));
-        GpuFence fence = encoder.createFence();
-        encoder.submit();
-        fence.awaitCompletion(GpuFence.NO_TIMEOUT);
+        RawVulkanCommands.copyBuffer((VulkanGpuBuffer) source.pearl(), offset,
+            (VulkanGpuBuffer) this.downloadBuffer, slot, size);
         consumer.accept(MemoryUtil.memAddress(this.downloadMapped) + slot, size);
         this.downloadCursor = 0;
     }

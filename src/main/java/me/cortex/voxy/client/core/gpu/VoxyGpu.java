@@ -2,9 +2,9 @@ package me.cortex.voxy.client.core.gpu;
 
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
-import com.mojang.renderpearl.api.commands.CommandEncoder;
-import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import me.cortex.voxy.client.core.VoxyBackend;
@@ -116,14 +116,10 @@ public final class VoxyGpu {
         int usage = USAGE_COPY_DST | USAGE_MAP_READ | USAGE_HINT_CLIENT_STORAGE;
         GpuBuffer buffer = device().createBuffer(() -> "Voxy texture readback", usage, bytes);
         try {
-            CommandEncoder encoder = device().createCommandEncoder();
-            // 5-arg overload copies the whole mip level: x=0,y=0,w,h from the
-            // texture's own dimensions; the Runnable is a destroy callback.
-            encoder.copyTextureToBuffer(texture, buffer, 0L, () -> {}, level);
-            GpuFence fence = encoder.createFence();
-            encoder.submit();
-            fence.awaitCompletion(GpuFence.NO_TIMEOUT);
-            fence.close();
+            // The raw transfer path stays legal while Iris/Sodium keep a render
+            // pass open; the shared RenderPearl encoder would throw here.
+            RawVulkanCommands.copyTextureToBuffer((VulkanGpuTexture) texture,
+                texture.getFormat(), level, width, height, (VulkanGpuBuffer) buffer, 0L);
 
             // MappedView.close() triggers the unmap (via its onClose action).
             // RenderPearl refuses to close a buffer while it still has an

@@ -89,9 +89,8 @@ final class PearlTextureResource implements VoxyTexture {
     @Override
     public void upload(int level, int x, int y, int width, int height, ByteBuffer data) {
         ByteBuffer src = data.duplicate();
-        var encoder = VoxyGpu.device().createCommandEncoder();
-        encoder.writeToTexture(this.texture, src, level, 0, x, y, width, height);
-        encoder.submit();
+        RawVulkanCommands.writeTexture((com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture) this.texture,
+            level, x, y, width, height, src);
     }
 
     @Override

@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core.gpu;
 
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
@@ -37,9 +38,9 @@ final class PearlBufferResource implements VoxyBuffer {
         ByteBuffer src = data.duplicate();
         int length = src.remaining();
         if (length == 0) return;
-        var encoder = VoxyGpu.device().createCommandEncoder();
-        encoder.writeToBuffer(this.buffer.slice(offset, length), src);
-        encoder.submit();
+        // RenderPearl's shared encoder rejects buffer writes while Sodium/Iris
+        // keep their render pass open. Raw Vulkan transfers do not.
+        RawVulkanCommands.writeBuffer((VulkanGpuBuffer) this.buffer, offset, src);
     }
 
     @Override
