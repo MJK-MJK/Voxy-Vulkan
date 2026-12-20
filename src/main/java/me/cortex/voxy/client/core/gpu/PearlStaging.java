@@ -85,7 +85,8 @@ final class PearlStaging implements VoxyStaging {
         for (Copy copy : this.pending) {
             GpuBufferSlice src = this.uploadBuffer.slice(copy.srcOffset, copy.size);
             GpuBufferSlice dst = copy.target.slice(copy.dstOffset, copy.size);
-            encoder.copyToBuffer(dst, src);
+            // RenderPearl expects (source, destination).
+            encoder.copyToBuffer(src, dst);
         }
         GpuFence fence = encoder.createFence();
         encoder.submit();
@@ -114,7 +115,7 @@ final class PearlStaging implements VoxyStaging {
             throw new IllegalStateException("Voxy download staging overflow");
         }
         CommandEncoder encoder = VoxyGpu.device().createCommandEncoder();
-        encoder.copyToBuffer(this.downloadBuffer.slice(slot, size), source.pearl().slice(offset, size));
+        encoder.copyToBuffer(source.pearl().slice(offset, size), this.downloadBuffer.slice(slot, size));
         GpuFence fence = encoder.createFence();
         encoder.submit();
         fence.awaitCompletion(GpuFence.NO_TIMEOUT);
