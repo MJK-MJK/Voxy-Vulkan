@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.FrameBufferCache;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import com.mojang.renderpearl.backend.opengl.GlTextureView;
+import me.cortex.voxy.client.core.VoxyBackend;
 
 import java.lang.reflect.Constructor;
 import java.util.HashMap;
@@ -54,6 +55,10 @@ public final class GlTextureViewBridge {
      * texture" and bind an empty texture.
      */
     public static synchronized GpuTextureView placeholder() {
+        // This bridge wraps raw GL texture names. On the Vulkan backend there
+        // is no GL context, so glCreateTextures would abort the JVM in LWJGL.
+        // Vulkan LoD never samples these views, so return no placeholder.
+        if (VoxyBackend.isVulkan()) return null;
         if (PLACEHOLDER != null) return PLACEHOLDER;
         int glId = glCreateTextures(GL_TEXTURE_2D);
         glTextureStorage2D(glId, 1, GL_DEPTH_COMPONENT24, 1, 1);

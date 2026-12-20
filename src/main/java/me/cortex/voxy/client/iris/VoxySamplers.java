@@ -2,6 +2,7 @@ package me.cortex.voxy.client.iris;
 
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import me.cortex.voxy.client.core.VoxyBackend;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder;
 import net.irisshaders.iris.gl.sampler.SamplerHolder.TextureBinding;
@@ -14,6 +15,14 @@ import static org.lwjgl.opengl.GL30C.GL_DEPTH_COMPONENT32F;
 
 public class VoxySamplers {
     public static void addSamplers(IrisRenderingPipeline pipeline, SamplerHolder samplers) {
+        // On the Vulkan backend Voxy renders LoD through its own raw Vulkan
+        // graphics pipeline with precompiled SPIR-V; it never samples these
+        // GL-backed Iris depth targets. Worse, IrisVoxyRenderPipeline is not
+        // constructed on Vulkan, so depthView() would fall back to the GL
+        // placeholder below and call glCreateTextures without a GL context,
+        // which aborts the JVM inside LWJGL. Skip registration entirely.
+        if (VoxyBackend.isVulkan()) return;
+
         var patchData = ((IGetVoxyPatchData) pipeline).voxy$getPatchData();
         if (patchData == null) return;
 
