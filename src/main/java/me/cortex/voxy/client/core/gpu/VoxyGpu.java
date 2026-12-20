@@ -125,10 +125,15 @@ public final class VoxyGpu {
             fence.awaitCompletion(GpuFence.NO_TIMEOUT);
             fence.close();
 
-            ByteBuffer mapped = buffer.map(0, bytes, true, false).data();
-            int[] pixels = new int[width * height];
-            mapped.asIntBuffer().get(pixels);
-            return pixels;
+            // MappedView.close() triggers the unmap (via its onClose action).
+            // RenderPearl refuses to close a buffer while it still has an
+            // active mapping, so the view must be closed before the buffer.
+            try (var mapped = buffer.map(0, bytes, true, false)) {
+                ByteBuffer data = mapped.data();
+                int[] pixels = new int[width * height];
+                data.asIntBuffer().get(pixels);
+                return pixels;
+            }
         } finally {
             buffer.close();
         }
