@@ -3,10 +3,9 @@ package me.cortex.voxy.client.core;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.RenderPass;
-import com.mojang.renderpearl.api.textures.GpuTextureView;
 import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxyTexture;
 import me.cortex.voxy.client.core.gpu.VoxyTextureView;
-import me.cortex.voxy.client.core.gpu.VoxyVk;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
@@ -16,9 +15,9 @@ import me.cortex.voxy.client.core.rendering.section.backend.mdic.MDICViewport;
 import me.cortex.voxy.client.core.util.GPUTiming;
 import me.cortex.voxy.common.Logger;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.function.BooleanSupplier;
-
-import static org.lwjgl.vulkan.VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 /**
  * Minimal frame pipeline for the Vulkan backend.
@@ -27,12 +26,44 @@ import static org.lwjgl.vulkan.VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
  * plumbing that do not exist in a RenderPearl pass. Vulkan instead performs the
  * traversal in Voxy's compute pipelines and draws directly into the pass that
  * Sodium/Iris opened. The OpenGL/Iris pipelines remain untouched.</p>
+ *
+ * <p>RenderPearl exposes a single shared command encoder. Sodium/Iris keep the
+ * render pass open while Voxy is invoked, so no encoder command
+ * ({@code createRenderPass}, {@code writeToTexture}, ...) is legal at that
+ * point. A real HiZ pyramid therefore cannot be built inside the pass. Instead,
+ * two constant-depth placeholders are created once at construction time (which
+ * runs while the world is loading, outside any pass):</p>
+ * <ul>
+ *   <li>HiZ placeholder = FAR: occlusion culling degrades to "everything
+ *       visible" (no node is ever culled by depth).</li>
+ *   <li>depth placeholder = NEAR: the terrain fragment depth-discard becomes a
+ *       no-op; the hardware depth test still guarantees correct composition
+ *       with the vanilla terrain already in the depth attachment.</li>
+ * </ul>
  */
 public final class VulkanRenderPipeline extends AbstractRenderPipeline {
+    private final VoxyTexture vkHizPlaceholder;
+    private final VoxyTextureView vkHizPlaceholderView;
+    private final VoxyTexture vkDepthPlaceholder;
+    private final VoxyTextureView vkDepthPlaceholderView;
+
     VulkanRenderPipeline(RenderProperties properties, AsyncNodeManager nodeManager,
                          NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal,
                          BooleanSupplier frexSupplier) {
         super(properties, nodeManager, nodeCleaner, traversal, frexSupplier, false);
+        this.vkHizPlaceholder = createDepthPlaceholder(properties.clearDepth(), "Voxy HiZ placeholder");
+        this.vkHizPlaceholderView = this.vkHizPlaceholder.createView();
+        this.vkDepthPlaceholder = createDepthPlaceholder(properties.inverseClearDepth(), "Voxy depth placeholder");
+        this.vkDepthPlaceholderView = this.vkDepthPlaceholder.createView();
+    }
+
+    /** Creates a 1x1 R32F texture filled with a single constant depth value. */
+    private static VoxyTexture createDepthPlaceholder(float value, String label) {
+        VoxyTexture texture = VoxyGpu.createTexture(GpuFormat.R32_FLOAT, 1, 1, 1, label);
+        ByteBuffer data = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+        data.putFloat(value).flip();
+        texture.upload(0, data);
+        return texture;
     }
 
     @Override
@@ -52,28 +83,24 @@ public final class VulkanRenderPipeline extends AbstractRenderPipeline {
             return;
         }
 
-        VoxyTextureView sceneDepth = wrap(target.getDepthTextureView(), false);
-        viewport.hiZBuffer.buildMipChain(sceneDepth, target.width, target.height);
-        // HiZ levels were rendered by RenderPearl; the raw graphics pass samples
-        // level 0 through a descriptor, so record the resulting layout.
-        VoxyTextureView hiZFull = viewport.hiZBuffer.getHizTextureView();
-        VoxyVk.setLayout(VoxyVk.image(hiZFull), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        // Point traversal at the FAR placeholder before runDynamicWork binds it.
+        viewport.hiZBuffer.setVulkanPlaceholder(this.vkHizPlaceholderView);
 
-        VoxyTextureView hiZLevel0 = wrap(
-            VoxyGpu.device().createTextureView(hiZFull.pearl().texture(), 0, 1), true);
-        try {
-            GPUTiming.INSTANCE.marker("RO");
-            this.runDynamicWork(viewport);
-            GPUTiming.INSTANCE.marker();
+        GPUTiming.INSTANCE.marker("RO");
+        this.runDynamicWork(viewport);
+        GPUTiming.INSTANCE.marker();
 
-            renderer.renderVulkan((MDICViewport) viewport, pass, target, hiZLevel0);
-        } finally {
-            hiZLevel0.close();
-        }
+        // The NEAR placeholder disables per-fragment occlusion discard; the
+        // hardware depth test keeps Voxy terrain behind the vanilla terrain.
+        renderer.renderVulkan((MDICViewport) viewport, pass, target, this.vkDepthPlaceholderView);
     }
 
     @Override
     public void free() {
+        this.vkHizPlaceholderView.close();
+        this.vkHizPlaceholder.close();
+        this.vkDepthPlaceholderView.close();
+        this.vkDepthPlaceholder.close();
         super.free0();
     }
 
@@ -92,29 +119,5 @@ public final class VulkanRenderPipeline extends AbstractRenderPipeline {
 
     @Override
     public void setupAndBindTranslucent(Viewport<?> viewport) {
-    }
-
-    private static VoxyTextureView wrap(GpuTextureView view, boolean owned) {
-        GpuFormat format = view.texture().getFormat();
-        int width = view.getWidth(0);
-        int height = view.getHeight(0);
-        return new VoxyTextureView() {
-            @Override
-            public int width() { return width; }
-
-            @Override
-            public int height() { return height; }
-
-            @Override
-            public GpuFormat format() { return format; }
-
-            @Override
-            public GpuTextureView pearl() { return view; }
-
-            @Override
-            public void close() {
-                if (owned && !view.isClosed()) view.close();
-            }
-        };
     }
 }
