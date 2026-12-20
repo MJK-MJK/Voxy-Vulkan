@@ -1,10 +1,19 @@
 package me.cortex.voxy.client.core.gpu;
 
 import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import me.cortex.voxy.client.core.VoxyBackend;
 
+import java.nio.ByteBuffer;
+
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_COPY_DST;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_HINT_CLIENT_STORAGE;
+import static com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_MAP_READ;
 import static org.lwjgl.opengl.GL43C.GL_ALL_BARRIER_BITS;
 import static org.lwjgl.opengl.GL43C.glMemoryBarrier;
 
@@ -88,6 +97,41 @@ public final class VoxyGpu {
             return new PearlFramebufferResource(label);
         }
         return new GlFramebufferResource(label);
+    }
+
+    /**
+     * Reads back a mip level of a RenderPearl texture into a packed RGBA int
+     * array, synchronously. Used by the software model baker to sample the
+     * block atlas on the Vulkan backend where raw GL reads are illegal.
+     *
+     * @param texture the source texture (must have {@code USAGE_COPY_SRC})
+     * @param level   the mip level to read
+     * @param width   the mip width
+     * @param height  the mip height
+     * @return packed RGBA pixels in row-major order
+     */
+    public static int[] readTexture(GpuTexture texture, int level, int width, int height) {
+        int blockSize = texture.getFormat().blockSize();
+        long bytes = (long) width * height * blockSize;
+        int usage = USAGE_COPY_DST | USAGE_MAP_READ | USAGE_HINT_CLIENT_STORAGE;
+        GpuBuffer buffer = device().createBuffer(() -> "Voxy texture readback", usage, bytes);
+        try {
+            CommandEncoder encoder = device().createCommandEncoder();
+            // 5-arg overload copies the whole mip level: x=0,y=0,w,h from the
+            // texture's own dimensions; the Runnable is a destroy callback.
+            encoder.copyTextureToBuffer(texture, buffer, 0L, () -> {}, level);
+            GpuFence fence = encoder.createFence();
+            encoder.submit();
+            fence.awaitCompletion(GpuFence.NO_TIMEOUT);
+            fence.close();
+
+            ByteBuffer mapped = buffer.map(0, bytes, true, false).data();
+            int[] pixels = new int[width * height];
+            mapped.asIntBuffer().get(pixels);
+            return pixels;
+        } finally {
+            buffer.close();
+        }
     }
 
     /**

@@ -3,6 +3,9 @@ package me.cortex.voxy.client.iris;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import me.cortex.voxy.client.core.VoxyBackend;
+import me.cortex.voxy.client.core.gpu.VoxyGpu;
+import me.cortex.voxy.client.core.gpu.VoxyTexture;
+import me.cortex.voxy.client.core.gpu.VoxyTextureView;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder;
 import net.irisshaders.iris.gl.sampler.SamplerHolder.TextureBinding;
@@ -14,15 +17,24 @@ import static org.lwjgl.opengl.GL30C.GL_DEPTH32F_STENCIL8;
 import static org.lwjgl.opengl.GL30C.GL_DEPTH_COMPONENT32F;
 
 public class VoxySamplers {
-    public static void addSamplers(IrisRenderingPipeline pipeline, SamplerHolder samplers) {
-        // On the Vulkan backend Voxy renders LoD through its own raw Vulkan
-        // graphics pipeline with precompiled SPIR-V; it never samples these
-        // GL-backed Iris depth targets. Worse, IrisVoxyRenderPipeline is not
-        // constructed on Vulkan, so depthView() would fall back to the GL
-        // placeholder below and call glCreateTextures without a GL context,
-        // which aborts the JVM inside LWJGL. Skip registration entirely.
-        if (VoxyBackend.isVulkan()) return;
+    // Vulkan has no GL context, so the GL-backed depth placeholder cannot be
+    // used. The shader patch still references vxDepthTexOpaque/vxDepthTexTrans,
+    // so the samplers must resolve to a valid VulkanGpuTextureView or Iris
+    // aborts shader compilation ("no sampler registered"). Voxy's Vulkan LoD
+    // pipeline renders directly and never samples these, so a 1x1 depth tex is
+    // sufficient to keep the shader pack compiling.
+    private static VoxyTexture vkPlaceholderTexture;
+    private static VoxyTextureView vkPlaceholderView;
 
+    private static synchronized GpuTextureView vulkanPlaceholder() {
+        if (vkPlaceholderView == null) {
+            vkPlaceholderTexture = VoxyGpu.createTexture(GpuFormat.D32_FLOAT, 1, 1, 1, "Voxy Iris depth placeholder");
+            vkPlaceholderView = vkPlaceholderTexture.createView();
+        }
+        return vkPlaceholderView.pearl();
+    }
+
+    public static void addSamplers(IrisRenderingPipeline pipeline, SamplerHolder samplers) {
         var patchData = ((IGetVoxyPatchData) pipeline).voxy$getPatchData();
         if (patchData == null) return;
 
@@ -38,6 +50,23 @@ public class VoxySamplers {
         // Iris 1.12.3 no longer registers raw GL texture names. Wrap Voxy's
         // own depth textures as RenderPearl views so the new TextureBinding
         // API can carry them.
+        if (VoxyBackend.isVulkan()) {
+            // A valid Vulkan depth view keeps the patched shader compiling;
+            // Voxy's Vulkan LoD path never samples these bindings.
+            samplers.addTextureSampler(new TextureBinding(
+                opaqueNames[0],
+                VoxySamplers::vulkanPlaceholder,
+                () -> GlSampler.MIPPED_NEAREST_NEAREST
+            ), false, opaqueNames);
+
+            samplers.addTextureSampler(new TextureBinding(
+                translucentNames[0],
+                VoxySamplers::vulkanPlaceholder,
+                () -> GlSampler.MIPPED_NEAREST_NEAREST
+            ), false, translucentNames);
+            return;
+        }
+
         samplers.addTextureSampler(new TextureBinding(
             opaqueNames[0],
             () -> depthView(pipeline, false),
