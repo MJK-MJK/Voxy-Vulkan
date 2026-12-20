@@ -5,11 +5,11 @@ import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
+import me.cortex.voxy.client.core.VoxyBackend;
 import me.cortex.voxy.client.core.gpu.VoxyBuffer;
 import me.cortex.voxy.client.core.gpu.VoxyStaging;
 import me.cortex.voxy.client.core.gpu.VoxyTexture;
 import me.cortex.voxy.client.core.model.bakery.SoftwareModelTextureBakery;
-import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.common.util.Pair;
@@ -340,6 +340,17 @@ public class ModelFactory {
     public void processUploads() {
         var upload = this.uploadResults.poll();
         if (upload==null) return;
+
+        if (VoxyBackend.isOpenGL()) {
+            // Iris/shader packs can leave non-default GL pixel-store state behind.
+            // Restore it before supplying tightly packed atlas sub-images; otherwise
+            // the driver reads past the buffer according to UNPACK_ROW_LENGTH and
+            // crashes inside glTextureSubImage2D.
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        }
 
         do {
             upload.upload(this.storage);
