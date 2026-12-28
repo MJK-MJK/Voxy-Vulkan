@@ -98,13 +98,12 @@ final class PearlComputePipeline implements VoxyComputePipeline {
         var entries = VkDescriptorSetLayoutBinding.calloc(bindings.size(), stack);
         for (int i = 0; i < bindings.size(); i++) {
             Binding binding = bindings.get(i);
-            entries.position(i)
+            entries.get(i)
                 .binding(binding.index())
                 .descriptorType(vkDescriptorType(binding.type()))
                 .descriptorCount(1)
                 .stageFlags(VK_SHADER_STAGE_COMPUTE_BIT);
         }
-        entries.flip();
         var info = VkDescriptorSetLayoutCreateInfo.calloc(stack)
             .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
             .pBindings(entries);
@@ -154,11 +153,10 @@ final class PearlComputePipeline implements VoxyComputePipeline {
     private long createDescriptorPool(MemoryStack stack, List<Binding> bindings) {
         var sizes = VkDescriptorPoolSize.calloc(bindings.size(), stack);
         for (int i = 0; i < bindings.size(); i++) {
-            sizes.position(i)
+            sizes.get(i)
                 .type(vkDescriptorType(bindings.get(i).type()))
                 .descriptorCount(1);
         }
-        sizes.flip();
         var info = VkDescriptorPoolCreateInfo.calloc(stack)
             .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
             .maxSets(1)

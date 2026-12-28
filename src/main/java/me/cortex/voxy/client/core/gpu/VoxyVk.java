@@ -38,16 +38,41 @@ public final class VoxyVk {
     /** Returns the command buffer RenderPearl is recording this pass into. */
     public static VkCommandBuffer commandBuffer(RenderPass pass) {
         try {
-            Field backendField = com.mojang.renderpearl.frontend.FrontendRenderPass.class
-                .getDeclaredField("backend");
-            backendField.setAccessible(true);
-            Object backend = backendField.get(pass);
-            Field commandBufferField = backend.getClass().getDeclaredField("commandBuffer");
-            commandBufferField.setAccessible(true);
-            return (VkCommandBuffer) commandBufferField.get(backend);
+            Object backend = getFieldValue(pass, "backend");
+            // With Iris shader packs active the RenderPearl pass is wrapped in one
+            // or more ForwardingRenderPass backends that themselves expose no
+            // command buffer; unwrap through their "delegate" fields.
+            for (int i = 0; i < 8 && backend != null; i++) {
+                try {
+                    Field commandBufferField = findField(backend.getClass(), "commandBuffer");
+                    commandBufferField.setAccessible(true);
+                    return (VkCommandBuffer) commandBufferField.get(backend);
+                } catch (NoSuchFieldException e) {
+                    Field delegateField = findField(backend.getClass(), "delegate");
+                    delegateField.setAccessible(true);
+                    backend = delegateField.get(backend);
+                }
+            }
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("Unable to access RenderPearl Vulkan command buffer", e);
         }
+        throw new IllegalStateException("Unable to access RenderPearl Vulkan command buffer");
+    }
+
+    private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            try {
+                return current.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private static Object getFieldValue(Object target, String name) throws ReflectiveOperationException {
+        Field field = findField(target.getClass(), name);
+        field.setAccessible(true);
+        return field.get(target);
     }
 
     /**
